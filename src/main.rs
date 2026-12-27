@@ -5,7 +5,9 @@ use dialoguer::{Input, Select, theme::ColorfulTheme};
 use notify_rust::Notification;
 use std::{
     borrow::Cow,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     process::{self, Command},
     sync::OnceLock,
@@ -23,14 +25,16 @@ mod perf;
 mod render;
 mod scene;
 mod session;
+mod x11;
 
 use frame::RawFrame;
 use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
 use open::OpenGate;
 use session::{
     AreaSelection, CaptureSession, FullScreenSelection, GraphicalFormat, GraphicalPreferences,
-    OutputDestination, SaveLocationChoice, SessionOutcome, WindowSelection,
+    OutputDestination, SaveLocationChoice, SessionCommand, SessionOutcome, WindowSelection,
 };
+use x11::{Outcome, Purpose, X11};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -321,10 +325,49 @@ fn cli_intent(cli: &Cli) -> CliIntent {
     CliIntent::GraphicalDefault
 }
 
+/// The display server the overlay runs on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Backend {
+    Wayland,
+    X11,
+}
+
+/// Pick the overlay's display server.  Wayland wins when its compositor
+/// answers, because X11 windows only see part of a Wayland session.  A Wayland
+/// variable left over in an X11 session does not count.
+fn choose_backend(wayland: impl FnOnce() -> bool, display: Option<&OsStr>) -> Result<Backend> {
+    if wayland() {
+        Ok(Backend::Wayland)
+    } else if display.is_some_and(|display| !display.is_empty()) {
+        Ok(Backend::X11)
+    } else {
+        bail!(
+            "no graphical session found: no Wayland compositor answers and DISPLAY is not set; \
+             use --instant, --monitor, or --region to capture without the UI"
+        )
+    }
+}
+
+fn detect_backend() -> Result<Backend> {
+    choose_backend(
+        || {
+            // WAYLAND_SOCKET is an open connection that can be used only once,
+            // so leave it to the overlay.
+            env::var_os("WAYLAND_SOCKET").is_some()
+                || wayland_client::Connection::connect_to_env().is_ok()
+        },
+        env::var_os("DISPLAY").as_deref(),
+    )
+}
+
 /// Run the graphical screenshot UI.  With `measure` (the hidden `--measure`
 /// flag) the full open path runs, then the HUD cancels itself once it is on
 /// screen, so nothing is captured, saved, or copied.
 fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
+    if detect_backend()? == Backend::X11 {
+        return run_x11_screenshot_ui(measure).context("graphical UI failed");
+    }
+
     // Freeze every output at physical resolution *before* showing the overlay.
     // This guarantees the toolbar can never appear in a capture (the leak fix),
     // and lets window/area captures crop from a physical-resolution source
@@ -366,22 +409,57 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
         .map_err(|_| anyhow!("screen capture panicked"))??;
     let command = hud.context("graphical UI failed")?;
 
+    finish_graphical_session(&mut session, command, &snapshots, |selection| {
+        selected_window_image(&snapshots, selection)
+    })
+}
+
+/// The graphical UI on X11.  The overlay shows the frozen screen itself, so
+/// the capture comes first instead of running alongside the setup.
+fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
+    let x11 = X11::connect()?;
+    let snapshots = x11.capture_outputs()?;
+    let window_rects = x11.window_rects();
+    let mut session =
+        CaptureSession::with_preferences(load_graphical_preferences().unwrap_or_default());
+    let outcome = x11.run_overlay(
+        Purpose::Hud(session.preferences()),
+        load_runtime_appearance(),
+        &snapshots,
+        window_rects.clone(),
+        measure,
+    )?;
+    let Outcome::Command(command) = outcome else {
+        return Ok(());
+    };
+    finish_graphical_session(&mut session, command, &snapshots, |selection| {
+        x11_window_image(&snapshots, &window_rects, selection)
+    })
+}
+
+/// Carry out the HUD's final command on the frozen screen.
+fn finish_graphical_session(
+    session: &mut CaptureSession,
+    command: SessionCommand,
+    snapshots: &[OutputSnapshot],
+    window_image: impl FnOnce(&WindowSelection) -> Result<image::RgbaImage>,
+) -> Result<()> {
     match session.handle(command) {
         SessionOutcome::Continue => Ok(()),
         SessionOutcome::Cancelled => Ok(()),
         SessionOutcome::CaptureArea(selection, preferences) => {
             save_graphical_preferences(&preferences).ok();
-            let img = selected_area_image(&snapshots, &selection)?;
+            let img = selected_area_image(snapshots, &selection)?;
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureWindow(selection, preferences) => {
             save_graphical_preferences(&preferences).ok();
-            let img = selected_window_image(&snapshots, &selection)?;
+            let img = window_image(&selection)?;
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureFullScreen(selection, preferences) => {
             save_graphical_preferences(&preferences).ok();
-            let img = selected_full_screen_image(&snapshots, &selection)?;
+            let img = selected_full_screen_image(snapshots, &selection)?;
             save_graphical_capture(img, preferences)
         }
         SessionOutcome::Unsupported(message) => bail!(message),
@@ -710,6 +788,10 @@ fn map_concurrently<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -
 }
 
 fn select_area() -> Result<image::RgbaImage> {
+    if detect_backend()? == Backend::X11 {
+        return select_x11_area();
+    }
+
     // 1. Capture every monitor at physical resolution before showing the
     //    overlay (so the overlay itself is not in any screenshot).
     let all_screenshots = capture_all_outputs(|| {})?;
@@ -720,17 +802,39 @@ fn select_area() -> Result<image::RgbaImage> {
         overlay::run_selection_overlay(load_runtime_appearance())
             .context("area selection failed")?;
 
-    match selection {
-        Some(rect) => selected_area_image(
-            &all_screenshots,
-            &AreaSelection {
-                rect,
-                surface_size: surf_size,
-                output_name,
-            },
-        ),
-        None => bail!("selection cancelled"),
+    selection_image(&all_screenshots, (selection, surf_size, output_name))
+}
+
+fn select_x11_area() -> Result<image::RgbaImage> {
+    let x11 = X11::connect()?;
+    let snapshots = x11.capture_outputs()?;
+    let outcome = x11.run_overlay(
+        Purpose::Select,
+        load_runtime_appearance(),
+        &snapshots,
+        Vec::new(),
+        false,
+    )?;
+    match outcome {
+        Outcome::Selected(result) => selection_image(&snapshots, result),
+        Outcome::Cancelled | Outcome::Command(_) => bail!("selection cancelled"),
     }
+}
+
+/// Crop what a `--select` overlay returned out of the frozen screen.
+fn selection_image(
+    snapshots: &[OutputSnapshot],
+    (selection, surface_size, output_name): overlay::OverlayResult,
+) -> Result<image::RgbaImage> {
+    let rect = selection.context("selection cancelled")?;
+    selected_area_image(
+        snapshots,
+        &AreaSelection {
+            rect,
+            surface_size,
+            output_name,
+        },
+    )
 }
 
 #[hotpath::measure]
@@ -832,6 +936,25 @@ fn selected_window_image(
     }
 
     bail!("no capturable window found at the selected point; try clicking inside the window")
+}
+
+/// Crop the window the X11 overlay highlighted at the selected point out of the
+/// frozen screen.  `window_rects` is the list the overlay hit-tested.
+fn x11_window_image(
+    snapshots: &[OutputSnapshot],
+    window_rects: &[open::WindowRect],
+    selection: &WindowSelection,
+) -> Result<image::RgbaImage> {
+    let origin = snapshots
+        .iter()
+        .map(|snap| &snap.logical)
+        .find(|output| Some(&output.name) == selection.output_name.as_ref())
+        .map_or((0, 0), |output| (output.x, output.y));
+    let point = (f64::from(selection.point.0), f64::from(selection.point.1));
+    let (x, y, width, height) = overlay::window_rect_at_point(window_rects, origin, point)
+        .context("no window found at the selected point; try clicking inside the window")?;
+    crop_logical_rect_from_snapshots(snapshots, (origin.0 + x, origin.1 + y, width, height))
+        .context("the selected window is outside the captured displays")
 }
 
 fn selected_hyprland_window_image(
@@ -1612,7 +1735,6 @@ fn xdg_screenshots_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::SessionCommand;
     use clap::CommandFactory;
 
     /// Build an `OutputSnapshot` from a logical origin and a physical image.
@@ -1629,6 +1751,52 @@ mod tests {
             },
             image,
         }
+    }
+
+    #[test]
+    fn an_x11_session_gets_the_x11_overlay() {
+        let display = Some(OsStr::new(":0"));
+        assert_eq!(choose_backend(|| false, display).unwrap(), Backend::X11);
+        assert_eq!(choose_backend(|| true, display).unwrap(), Backend::Wayland);
+        assert_eq!(choose_backend(|| true, None).unwrap(), Backend::Wayland);
+    }
+
+    #[test]
+    fn without_a_display_server_the_error_names_both() {
+        for display in [None, Some(OsStr::new(""))] {
+            let error = choose_backend(|| false, display).unwrap_err().to_string();
+            assert!(error.contains("Wayland"), "{error}");
+            assert!(error.contains("DISPLAY"), "{error}");
+        }
+    }
+
+    #[test]
+    fn x11_window_capture_uses_the_clicked_monitor() {
+        let snapshot = |name: &str, x: i32, shade: u8| OutputSnapshot {
+            logical: LogicalOutput {
+                name: name.to_string(),
+                x,
+                y: 0,
+                width: 100,
+                height: 80,
+            },
+            image: image::RgbaImage::from_pixel(100, 80, image::Rgba([shade, 0, 0, 255])),
+        };
+        let snapshots = [snapshot("DP-1", 0, 1), snapshot("DP-2", 100, 2)];
+        // Both windows are at the same place relative to their monitor.
+        let rects = [(10, 10, 30, 20), (110, 10, 40, 25)];
+        let mut selection = WindowSelection {
+            point: (15, 15),
+            surface_size: (100, 80),
+            output_name: Some("DP-2".to_string()),
+        };
+
+        let image = x11_window_image(&snapshots, &rects, &selection).unwrap();
+        assert_eq!(image.dimensions(), (40, 25));
+        assert_eq!(image.get_pixel(0, 0).0[0], 2);
+
+        selection.point = (90, 70);
+        assert!(x11_window_image(&snapshots, &rects, &selection).is_err());
     }
 
     #[test]

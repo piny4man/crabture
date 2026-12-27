@@ -696,6 +696,7 @@ dependencies = [
  "usvg",
  "wayland-client",
  "wayland-protocols",
+ "x11rb",
  "xcap",
 ]
 

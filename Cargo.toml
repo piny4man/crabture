@@ -43,6 +43,9 @@ smithay-client-toolkit = { version = "0.20", default-features = false, features 
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
+# Overlay and capture on X11 (already in the tree through arboard).
+x11rb = { version = "0.13", features = ["image", "randr"] }
+
 # Direct wlroots screencopy for full physical-resolution capture (bypasses
 # the XDG portal path in xcap which crops to logical resolution).
 libwayshot-xcap = "0.3"
