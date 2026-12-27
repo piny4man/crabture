@@ -330,8 +330,16 @@ pub(crate) fn shortcut_session_command(
 /// `selection` is `Some((x, y, w, h))` in logical surface coordinates, or
 /// `None` if cancelled.  `output_name` identifies which monitor the overlay
 /// appeared on (e.g. `"eDP-1"`).
+///
+/// As in [`run_screenshot_hud`], `start_capture` starts the freeze capture
+/// that opens `gate`, once the surfaces are set up, and the overlay shows the
+/// frames it copied.
 #[hotpath::measure]
-pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
+pub fn run_selection_overlay(
+    appearance: Appearance,
+    gate: OpenGate,
+    start_capture: impl FnOnce(),
+) -> Result<OverlayResult> {
     let (conn, globals, mut event_queue) = hotpath::measure_block!("select::connect", {
         let conn = Connection::connect_to_env().context("failed to connect to Wayland")?;
         let (globals, event_queue) =
@@ -348,6 +356,7 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
     let perf = PerfState::new(&globals, &qh, "select", false);
+    let frozen_globals = FrozenGlobals::bind(&globals, &compositor, &qh);
 
     let mut state = OverlayState {
         registry_state: RegistryState::new(&globals),
@@ -363,9 +372,9 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
         overlays: Vec::new(),
         active_surface: None,
         window_rects: Vec::new(),
-        gate: OpenGate::open(Vec::new()),
-        frozen_globals: None,
-        opening: false,
+        gate,
+        frozen_globals,
+        opening: true,
         hud_active: false,
         preferences: GraphicalPreferences::default(),
         appearance,
@@ -385,6 +394,14 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
             .context("Wayland roundtrip error")?
     );
     state.create_overlays(&qh, "crabture-select");
+    hotpath::measure_block!(
+        "select::configure",
+        event_queue
+            .roundtrip(&mut state)
+            .context("Wayland roundtrip error")?
+    );
+    start_capture();
+    state.open(&qh);
 
     loop {
         event_queue
