@@ -129,7 +129,7 @@ writes the report and, unlike finishing a selection, saves no capture. For
 `--select`, drag and press `Escape` or right-click before releasing, so
 nothing is saved. Option keys and buttons change the saved preferences, so
 back up `~/.config/crabture/preferences` first. Repeat until each metric has
-at least 30 samples. Repeat until each metric has at least 30 samples.
+at least 30 samples.
 
 ## What is instrumented
 
