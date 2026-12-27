@@ -168,31 +168,46 @@ Re-measured on 0.4.1 in the performance profile on AC, with an external
 2560×1440 143.9 Hz monitor next to eDP-1. The numbers above are for eDP-1 alone,
 so the two sets are not directly comparable.
 
-1. **Outputs were captured one after another.** `capture_all_outputs` took
-   ~52 ms and the first frame, already painted, waited ~26 ms for it in
-   `OpenGate::wait` (medians of 10 warm reports). *Fix:* `map_concurrently`
-   captures every output at once; the new `capture_output` span reports each
-   one. Interleaved `--measure` opens, `first-content-present` median / p95:
+Crabture does not stay in the background, so the open that matters is the cold
+one: `--measure` after at least 2 s of idle.
 
-   | | n per side | one by one | concurrent |
-   | --- | --- | --- | --- |
-   | warm | 30 | 77.7 / 86.2 ms | 69.2 / 77.9 ms |
-   | cold | 21 | 76.2 / 84.4 ms | 75.9 / 84.5 ms |
+1. **Capturing outputs concurrently does not shorten a cold open.** Screencopying
+   every output at once instead of one after another took a warm open from
+   77.7 / 86.2 to 69.2 / 77.9 ms (median / p95, n = 30 per side), but a cold one
+   only from 76.2 / 84.4 to 75.9 / 84.5 ms (n = 21).
 
-   **Only warm opens gain.** A separate cold run of 30 per side agreed
-   (79.5 against 79.7 ms median). With one output nothing changes.
+2. **HUD setup queued behind the capture.** Hyprland answers no other request
+   while it does a cold screencopy. In `WAYLAND_DEBUG` timelines (8 cold opens per
+   side) a shorter capture only moved the overlay's configure from 19 to 34 ms,
+   and the first commit stayed at 52–55 ms. Three things then held it back:
+   painting started late, each output was painted and committed before the next
+   one, and the gate also waited for the conversion to RGBA.
 
-2. **A shorter capture does not shorten a cold open.** In cold reports (6 per
-   side) the concurrent capture ends ~9 ms sooner (52 → 43 ms), but
-   `hud::connect` grows from 15 to 29 ms and `enumerate_window_rects` from 22
-   to 37 ms, although its two `hyprctl` calls take ~8 ms on an idle
-   compositor. This suggests the requests queue in Hyprland behind the
-   screencopies. Connecting the HUD before starting the captures was tried and
-   changed nothing (76.1 ms cold, 69.4 ms warm), so it was dropped. What
-   limits the cold open is still unknown.
+   *Fix:* the HUD creates its surfaces and learns their sizes first, then starts
+   the concurrent capture and paints every output while the compositor is busy.
+   The gate opens once every frame is copied (`src/frame.rs`); the conversion
+   runs behind the visible overlay. Interleaved cold opens,
+   `first-content-present`:
+
+   | | n | median / p95 |
+   | --- | --- | --- |
+   | `main` | 29 | 76.9 / 91.0 ms |
+   | branch | 30 | 65.5 / 72.1 ms |
+
+   (One `main` open printed no sample.) **Still above the 50 ms target.** In the
+   one timeline read in detail, the commits followed the last copy within ~3 ms,
+   at ~45 ms, and the frame was presented ~22 ms later, so most of what is left
+   is the compositor's copy and presentation. Single-output opens and the
+   balanced profile were not measured.
+
+   *Leak check:* a temporary build compared each frozen snapshot with a
+   screenshot taken before the HUD existed. Over 10 cold opens eDP-1 differed in
+   at most 0.64 % of its pixels and the external monitor in none; a leaked
+   overlay would dim the whole screen.
 
 3. **The first paint is mostly page faults.** `scene::paint` totals ~27 ms per
-   open, 18 ms of it the first fill of eDP-1. In a standalone test, filling a
+   open, 18 ms of it the first fill of eDP-1 (measured before the fix above, which
+   overlaps it with the capture). In a standalone test, filling a
    fresh 2880×1800 shared buffer took 9.8 ms and 5063 page faults; refilling it
    took 1.0 ms. Not fixed: candidates are pre-faulting the buffers on another
    thread, or a single-pixel buffer scaled by `wp_viewporter` for the

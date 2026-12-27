@@ -350,6 +350,7 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
         active_surface: None,
         window_rects: Vec::new(),
         gate: OpenGate::open(Vec::new()),
+        opening: false,
         hud_active: false,
         preferences: GraphicalPreferences::default(),
         appearance,
@@ -396,12 +397,17 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
 /// Run the screenshot HUD and return the session command it ended with.  With
 /// `measure`, the HUD cancels itself once its first frame with content has
 /// been presented (the `--measure` open benchmark).
+///
+/// `start_capture` starts the freeze capture that opens `gate`.  It is called
+/// once the surfaces are set up, because the compositor answers nothing while
+/// it copies the screen, and that time is better spent painting.
 #[hotpath::measure]
 pub fn run_screenshot_hud(
     default_preferences: GraphicalPreferences,
     gate: OpenGate,
     appearance: Appearance,
     measure: bool,
+    start_capture: impl FnOnce(),
 ) -> Result<SessionCommand> {
     let (conn, globals, mut event_queue) = hotpath::measure_block!("hud::connect", {
         let conn = Connection::connect_to_env().context("failed to connect to Wayland")?;
@@ -432,6 +438,7 @@ pub fn run_screenshot_hud(
         active_surface: None,
         window_rects: Vec::new(),
         gate,
+        opening: true,
         hud_active: true,
         preferences: default_preferences,
         appearance,
@@ -451,14 +458,21 @@ pub fn run_screenshot_hud(
             .context("Wayland roundtrip error")?
     );
     state.create_overlays(&qh, "crabture-hud");
+    // Learn the surface sizes before the capture keeps the compositor busy.
+    // An overlay configured later than this draws from `configure` as usual.
+    hotpath::measure_block!(
+        "hud::configure",
+        event_queue
+            .roundtrip(&mut state)
+            .context("Wayland roundtrip error")?
+    );
+    start_capture();
+    state.open(&qh);
 
-    loop {
+    while !state.exit {
         event_queue
             .blocking_dispatch(&mut state)
             .context("Wayland dispatch error")?;
-        if state.exit {
-            break;
-        }
     }
 
     let result = if state.cancelled {
@@ -709,6 +723,8 @@ struct OverlayState {
     window_rects: Vec<WindowRect>,
     /// Holds the first buffer commit until the freeze capture has returned.
     gate: OpenGate,
+    /// Until [`open`](Self::open) has run: first configures only record sizes.
+    opening: bool,
 
     hud_active: bool,
     preferences: GraphicalPreferences,
@@ -841,6 +857,33 @@ impl OverlayState {
     fn active_output_name(&self) -> Option<String> {
         self.active_index()
             .and_then(|i| self.overlays[i].output_name.clone())
+    }
+
+    /// Show the first frame on every configured overlay.  All of them are
+    /// painted before the first waits on the gate, so once the capture is done
+    /// only commits are left and no monitor waits for another one's paint.
+    #[hotpath::measure(impl_type = "OverlayState")]
+    fn open(&mut self, qh: &QueueHandle<Self>) {
+        self.opening = false;
+        let active = self.active_index();
+        let configured: Vec<usize> = (0..self.overlays.len())
+            .filter(|&idx| self.overlays[idx].surface_w > 0 && self.overlays[idx].surface_h > 0)
+            .collect();
+        for &idx in &configured {
+            let ov = &mut self.overlays[idx];
+            ov.first_configure = false;
+            // The buffer remembers this frame; `redraw` finds it up to date.
+            ov.paint(
+                &self.shm,
+                self.preferences,
+                &self.appearance,
+                self.hud_active,
+                active == Some(idx),
+            );
+        }
+        for idx in configured {
+            self.redraw(idx, qh);
+        }
     }
 
     /// Redraw a single overlay surface.  Splits the shared, read-only session
@@ -1059,24 +1102,22 @@ impl OutputOverlay {
         .visible()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Paint the current frame into a free buffer without showing it.  Returns
+    /// the buffer's index and what it now shows.
     #[hotpath::measure(impl_type = "OutputOverlay")]
-    fn draw(
+    fn paint(
         &mut self,
-        qh: &QueueHandle<OverlayState>,
         shm: &Shm,
-        gate: &mut OpenGate,
         preferences: GraphicalPreferences,
         appearance: &Appearance,
         hud_active: bool,
         is_active: bool,
-        perf: Option<&mut PerfState>,
-    ) {
+    ) -> Option<(usize, Scene)> {
         let scale = self.buffer_scale.max(1) as usize;
         let lw = self.surface_w as usize;
         let lh = self.surface_h as usize;
         if lw == 0 || lh == 0 {
-            return;
+            return None;
         }
 
         // Allocate the buffer at physical resolution (logical × scale) so the
@@ -1091,7 +1132,7 @@ impl OutputOverlay {
                     self.pool = p;
                     self.buffers.clear();
                 }
-                Err(_) => return,
+                Err(_) => return None,
             }
         }
 
@@ -1121,13 +1162,9 @@ impl OutputOverlay {
         // Buffers persist across frames and remember what they show, so with
         // the compositor holding the previous one, the other is at most two
         // frames behind and catches up with thin strips, not a full refill.
-        let Some(slot) = self.free_buffer(pw, ph) else {
-            return;
-        };
+        let slot = self.free_buffer(pw, ph)?;
         let frame = &mut self.buffers[slot];
-        let Some(canvas) = frame.buffer.canvas(&mut self.pool) else {
-            return;
-        };
+        let canvas = frame.buffer.canvas(&mut self.pool)?;
         // Safety: canvas is aligned and sized as wl_shm buffer (4-byte pixels).
         let pixels: &mut [u32] =
             unsafe { std::slice::from_raw_parts_mut(canvas.as_mut_ptr() as *mut u32, pw * ph) };
@@ -1140,6 +1177,26 @@ impl OutputOverlay {
             scene::paint(pixels, &scene, toolbar, rect);
         }
         frame.scene = Some(scene);
+        Some((slot, scene))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[hotpath::measure(impl_type = "OutputOverlay")]
+    fn draw(
+        &mut self,
+        qh: &QueueHandle<OverlayState>,
+        shm: &Shm,
+        gate: &mut OpenGate,
+        preferences: GraphicalPreferences,
+        appearance: &Appearance,
+        hud_active: bool,
+        is_active: bool,
+        perf: Option<&mut PerfState>,
+    ) {
+        let Some((slot, scene)) = self.paint(shm, preferences, appearance, hud_active, is_active)
+        else {
+            return;
+        };
 
         // Everything above overlapped the freeze capture; showing the frame
         // must wait for it, or the overlay could appear in the screenshot.
@@ -1148,7 +1205,7 @@ impl OutputOverlay {
         };
 
         let surface = self.layer.wl_surface();
-        surface.set_buffer_scale(scale as i32);
+        surface.set_buffer_scale(self.buffer_scale.max(1));
         // Damage only what changed since the last committed frame.  A frame
         // that looks the same is still committed (it may answer a frame
         // callback or a discarded open frame), damaged whole as before.
@@ -1166,7 +1223,7 @@ impl OutputOverlay {
         }
         self.committed = Some(scene);
 
-        attach_after_capture(&frame.buffer, surface, captured);
+        attach_after_capture(&self.buffers[slot].buffer, surface, captured);
 
         // Throttle redraws to the compositor's frame clock: always request a
         // callback for the next frame so motion-driven redraws (HUD hover,
@@ -1669,7 +1726,7 @@ impl LayerShellHandler for OverlayState {
             ov.first_configure
         };
 
-        if first {
+        if first && !self.opening {
             self.overlays[idx].first_configure = false;
             self.redraw(idx, qh);
         }

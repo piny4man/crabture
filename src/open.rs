@@ -1,9 +1,10 @@
 //! Ordering for the HUD open path.
 //!
-//! The freeze capture and the window enumeration run on background threads
-//! while the main thread loads the appearance and sets up the Wayland
-//! surfaces.  The overlay must not show anything until the capture has
-//! returned, or the toolbar could end up in the screenshot.  [`OpenGate`]
+//! The window enumeration runs on a background thread while the main thread
+//! loads the appearance and sets up the Wayland surfaces; the freeze capture
+//! then runs on another while the main thread paints.  The overlay must not
+//! show anything until every output has been copied, or the toolbar could end
+//! up in the screenshot.  [`OpenGate`]
 //! enforces that: attaching an overlay buffer takes a [`CaptureDone`] proof,
 //! and the only way to get one is [`OpenGate::wait`].
 
@@ -13,7 +14,7 @@ use std::thread::JoinHandle;
 /// A window as a global logical rectangle.
 pub type WindowRect = (i32, i32, u32, u32);
 
-/// Proof that the freeze capture has returned successfully.  Only
+/// Proof that the freeze capture has copied the screen.  Only
 /// [`OpenGate::wait`] creates one.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureDone(());

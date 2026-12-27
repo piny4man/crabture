@@ -16,6 +16,7 @@ use time::OffsetDateTime;
 use xcap::{Monitor, Window};
 
 mod appearance;
+mod frame;
 mod open;
 mod overlay;
 mod perf;
@@ -23,6 +24,8 @@ mod render;
 mod scene;
 mod session;
 
+use frame::RawFrame;
+use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
 use open::OpenGate;
 use session::{
     AreaSelection, CaptureSession, FullScreenSelection, GraphicalFormat, GraphicalPreferences,
@@ -149,6 +152,30 @@ struct OutputSnapshot {
     image: image::RgbaImage,
 }
 
+/// An output whose contents have been copied but maybe not converted yet.
+struct CopiedOutput {
+    logical: LogicalOutput,
+    pixels: CopiedPixels,
+}
+
+enum CopiedPixels {
+    Raw(RawFrame),
+    Converted(image::RgbaImage),
+}
+
+impl CopiedOutput {
+    #[hotpath::measure(impl_type = "CopiedOutput")]
+    fn to_snapshot(&self) -> Result<OutputSnapshot> {
+        Ok(OutputSnapshot {
+            logical: self.logical.clone(),
+            image: match &self.pixels {
+                CopiedPixels::Raw(frame) => frame.to_rgba()?,
+                CopiedPixels::Converted(image) => image.clone(),
+            },
+        })
+    }
+}
+
 const CLIPBOARD_IMAGE_MAGIC: &[u8; 8] = b"CBTRGBA1";
 const CLIPBOARD_IMAGE_HEADER_LEN: usize = 16;
 
@@ -171,7 +198,7 @@ fn main() -> Result<()> {
 
     if matches!(intent, CliIntent::ListMonitors) {
         // Prefer libwayshot for accurate physical resolution on Wayland.
-        if let Ok(conn) = libwayshot_xcap::WayshotConnection::new() {
+        if let Ok(conn) = WayshotConnection::new() {
             let outputs = conn.get_all_outputs();
             for (i, o) in outputs.iter().enumerate() {
                 let name = &o.name;
@@ -301,15 +328,10 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
     // Freeze every output at physical resolution *before* showing the overlay.
     // This guarantees the toolbar can never appear in a capture (the leak fix),
     // and lets window/area captures crop from a physical-resolution source
-    // instead of re-capturing at logical resolution.  The capture runs in the
-    // background while the rest of the open path sets up the overlay; the
-    // gate holds the overlay's first commit until it has returned.
+    // instead of re-capturing at logical resolution.  The HUD starts the
+    // capture once its surfaces exist and paints while it runs; the gate holds
+    // the overlay's first commit until every output has been copied.
     let (mut gate, signal) = OpenGate::new();
-    let capture = thread::spawn(move || {
-        let snapshots = capture_all_outputs();
-        signal.finish(snapshots.is_ok());
-        snapshots
-    });
 
     // Enumerate on-screen windows (global logical rects, in capture-selection
     // order) so the overlay can highlight the window the pointer is over in
@@ -320,7 +342,24 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
     let appearance = load_runtime_appearance();
     let mut session = CaptureSession::with_preferences(preferences);
 
-    let hud = overlay::run_screenshot_hud(session.preferences(), gate, appearance, measure);
+    let mut capture = None;
+    let hud = overlay::run_screenshot_hud(session.preferences(), gate, appearance, measure, || {
+        // Without a finished copy the signal is dropped, which counts as
+        // a failed capture.
+        capture = Some(thread::spawn(move || {
+            let mut signal = Some(signal);
+            capture_all_outputs(|| {
+                if let Some(signal) = signal.take() {
+                    signal.finish(true);
+                }
+            })
+        }));
+    });
+    let Some(capture) = capture else {
+        // The HUD failed before it could start the capture.
+        hud.context("graphical UI failed")?;
+        bail!("the graphical UI never started the screen capture");
+    };
     // A failed capture closes the HUD before it shows; report that first.
     let snapshots = capture
         .join()
@@ -548,7 +587,7 @@ fn run_interactive(shot_dir: &Path, format: &str) -> Result<()> {
 #[hotpath::measure]
 fn capture_fullscreen() -> Result<image::RgbaImage> {
     // Try wlroots screencopy first — returns full physical resolution.
-    if let Ok(conn) = libwayshot_xcap::WayshotConnection::new() {
+    if let Ok(conn) = WayshotConnection::new() {
         let outputs = conn.get_all_outputs();
         if let Some(output) = outputs.first()
             && let Ok(img) = conn.screenshot_single_output(output, false)
@@ -564,18 +603,23 @@ fn capture_fullscreen() -> Result<image::RgbaImage> {
 
 /// Capture every monitor individually, returning a snapshot per output tagged
 /// with its logical region.  Each screenshot is at the monitor's native
-/// physical resolution.
+/// physical resolution.  `copied` runs as soon as the screen contents are
+/// safely copied, before the slower conversion to RGBA: from then on, whatever
+/// appears on screen cannot end up in the snapshots.  It does not run when the
+/// capture fails.
 #[hotpath::measure]
-fn capture_all_outputs() -> Result<Vec<OutputSnapshot>> {
+fn capture_all_outputs(mut copied: impl FnMut()) -> Result<Vec<OutputSnapshot>> {
     // Try wlroots screencopy first — accurate physical resolution per output.
-    if let Ok(conn) = libwayshot_xcap::WayshotConnection::new() {
-        let outputs = conn.get_all_outputs();
-        let shots: Vec<_> = map_concurrently(outputs, |output| capture_output(&conn, output))
-            .into_iter()
-            .flatten()
-            .collect();
-        if !shots.is_empty() {
-            return Ok(shots);
+    if let Ok(conn) = WayshotConnection::new() {
+        let frames = copy_all(
+            conn.get_all_outputs(),
+            |output| copy_output(&conn, output),
+            &mut copied,
+        );
+        if !frames.is_empty() {
+            return map_concurrently(&frames, CopiedOutput::to_snapshot)
+                .into_iter()
+                .collect();
         }
     }
 
@@ -601,30 +645,49 @@ fn capture_all_outputs() -> Result<Vec<OutputSnapshot>> {
     if shots.is_empty() {
         bail!("no monitors found");
     }
+    copied();
     Ok(shots)
 }
 
-/// Screencopy one output, or `None` when the compositor refuses it.
+/// Screencopy one output, or `None` when the compositor refuses it.  Returns
+/// once the compositor has written the frame.
 #[hotpath::measure]
-fn capture_output(
-    conn: &libwayshot_xcap::WayshotConnection,
-    output: &libwayshot_xcap::output::OutputInfo,
-) -> Option<OutputSnapshot> {
-    let image = conn
-        .screenshot_single_output(output, false)
-        .ok()?
-        .into_rgba8();
+fn copy_output(conn: &WayshotConnection, output: &OutputInfo) -> Option<CopiedOutput> {
     let region = output.logical_region.inner;
-    Some(OutputSnapshot {
-        logical: LogicalOutput {
-            name: output.name.clone(),
-            x: region.position.x,
-            y: region.position.y,
-            width: region.size.width,
-            height: region.size.height,
-        },
-        image,
-    })
+    let logical = LogicalOutput {
+        name: output.name.clone(),
+        x: region.position.x,
+        y: region.position.y,
+        width: region.size.width,
+        height: region.size.height,
+    };
+    let pixels = match RawFrame::copy(conn, output) {
+        Some(frame) => CopiedPixels::Raw(frame),
+        // libwayshot knows more formats, but converts before it returns.
+        None => CopiedPixels::Converted(
+            conn.screenshot_single_output(output, false)
+                .ok()?
+                .into_rgba8(),
+        ),
+    };
+    Some(CopiedOutput { logical, pixels })
+}
+
+/// Copy every item at once and call `copied` when the last copy is done, or not
+/// at all when none succeeded.
+fn copy_all<T: Sync, C: Send>(
+    items: &[T],
+    copy: impl Fn(&T) -> Option<C> + Sync,
+    copied: impl FnOnce(),
+) -> Vec<C> {
+    let copies: Vec<_> = map_concurrently(items, copy)
+        .into_iter()
+        .flatten()
+        .collect();
+    if !copies.is_empty() {
+        copied();
+    }
+    copies
 }
 
 /// Run `f` on every item at once, returning the results in item order.
@@ -649,7 +712,7 @@ fn map_concurrently<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -
 fn select_area() -> Result<image::RgbaImage> {
     // 1. Capture every monitor at physical resolution before showing the
     //    overlay (so the overlay itself is not in any screenshot).
-    let all_screenshots = capture_all_outputs()?;
+    let all_screenshots = capture_all_outputs(|| {})?;
 
     // 2. Run the Wayland layer-shell overlay for area selection.
     //    Returns (selection, surface_logical_size, output_name).
@@ -1066,7 +1129,7 @@ fn wayland_window_target_points(selection: &WindowSelection) -> Vec<(i32, i32)> 
 
 fn map_window_target_to_wayland_output(selection: &WindowSelection) -> Option<(i32, i32)> {
     let target_output = selection.output_name.as_ref()?;
-    let conn = libwayshot_xcap::WayshotConnection::new().ok()?;
+    let conn = WayshotConnection::new().ok()?;
     let output = conn
         .get_all_outputs()
         .iter()
@@ -1292,7 +1355,7 @@ fn capture(kind: CaptureKind) -> Result<image::RgbaImage> {
         CaptureKind::Primary => capture_fullscreen(),
         CaptureKind::Monitor(idx) => {
             // Try libwayshot first for correct resolution.
-            if let Ok(conn) = libwayshot_xcap::WayshotConnection::new() {
+            if let Ok(conn) = WayshotConnection::new() {
                 let outputs = conn.get_all_outputs();
                 if let Some(output) = outputs.get(idx)
                     && let Ok(img) = conn.screenshot_single_output(output, false)
@@ -1566,6 +1629,32 @@ mod tests {
             },
             image,
         }
+    }
+
+    #[test]
+    fn copy_all_reports_only_after_the_last_copy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let done = AtomicUsize::new(0);
+        let mut seen = None;
+        let copies = copy_all(
+            &[30, 0, 10],
+            |&ms| {
+                sleep(Duration::from_millis(ms));
+                done.fetch_add(1, Ordering::SeqCst);
+                (ms != 0).then_some(ms)
+            },
+            || seen = Some(done.load(Ordering::SeqCst)),
+        );
+        assert_eq!(copies, [30, 10], "a refused output is skipped");
+        assert_eq!(seen, Some(3));
+    }
+
+    #[test]
+    fn copy_all_stays_silent_when_every_copy_fails() {
+        let mut called = false;
+        let copies = copy_all(&[1, 2], |_| None::<u8>, || called = true);
+        assert!(copies.is_empty());
+        assert!(!called, "the overlay must stay hidden for the fallback");
     }
 
     #[test]

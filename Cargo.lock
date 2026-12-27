@@ -685,6 +685,7 @@ dependencies = [
  "libwayshot-xcap",
  "notify-rust",
  "resvg",
+ "rustix 1.1.3",
  "serde",
  "serde_json",
  "smithay-client-toolkit",
