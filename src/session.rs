@@ -117,6 +117,9 @@ pub struct GraphicalPreferences {
     pub format: GraphicalFormat,
     pub location: SaveLocationChoice,
     pub mode: CaptureMode,
+    /// Whether the compositor draws the pointer into the capture.  The screen
+    /// is frozen before the toolbar shows, so a change applies to the next one.
+    pub cursor: bool,
 }
 
 impl Default for GraphicalPreferences {
@@ -126,6 +129,7 @@ impl Default for GraphicalPreferences {
             format: GraphicalFormat::Png,
             location: SaveLocationChoice::Screenshots,
             mode: CaptureMode::Area,
+            cursor: false,
         }
     }
 }
@@ -143,6 +147,7 @@ pub enum SessionCommand {
     SetOutput(OutputDestination),
     SetFormat(GraphicalFormat),
     SetLocation(SaveLocationChoice),
+    SetCursor(bool),
     CaptureArea(AreaSelection, GraphicalPreferences),
     CaptureWindow(WindowSelection, GraphicalPreferences),
     CaptureFullScreen(FullScreenSelection, GraphicalPreferences),
@@ -204,6 +209,10 @@ impl CaptureSession {
             }
             SessionCommand::SetLocation(location) => {
                 self.preferences.location = location;
+                SessionOutcome::Continue
+            }
+            SessionCommand::SetCursor(cursor) => {
+                self.preferences.cursor = cursor;
                 SessionOutcome::Continue
             }
             SessionCommand::CaptureArea(selection, preferences)
@@ -407,6 +416,18 @@ mod tests {
             session.preferences().location,
             SaveLocationChoice::CurrentDirectory
         );
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_until_it_is_turned_on() {
+        let mut session = CaptureSession::default();
+        assert!(!session.preferences().cursor);
+
+        assert_eq!(
+            session.handle(SessionCommand::SetCursor(true)),
+            SessionOutcome::Continue
+        );
+        assert!(session.preferences().cursor);
     }
 
     #[test]

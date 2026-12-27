@@ -130,6 +130,17 @@ fn location_value(location: SaveLocationChoice) -> &'static str {
     }
 }
 
+/// The Cursor chip's value.  The screen on show was frozen with the cursor
+/// choice it was opened with, so a change says it waits for the next shot.
+fn cursor_value(cursor: bool, frame_cursor: bool) -> &'static str {
+    match (cursor, cursor == frame_cursor) {
+        (true, true) => "On",
+        (false, true) => "Off",
+        (true, false) => "On next shot",
+        (false, false) => "Off next shot",
+    }
+}
+
 fn mode_width(font: &FontVec, label: &str, shortcut: char) -> f32 {
     BTN_PAD_X
         + ICON
@@ -163,12 +174,14 @@ fn action_width(font: &FontVec, label: &str, hint: Hint) -> f32 {
     BTN_PAD_X + text_width(font, label, LABEL_PX) + HINT_GAP + hint_width(font, hint) + BTN_PAD_X
 }
 
-/// Build the toolbar layout in logical surface coordinates.
+/// Build the toolbar layout in logical surface coordinates.  `frame_cursor`
+/// says whether the frozen screen on show has the pointer drawn in.
 #[hotpath::measure]
 pub fn toolbar_layout(
     surface_w: usize,
     surface_h: usize,
     prefs: GraphicalPreferences,
+    frame_cursor: bool,
     appearance: &Appearance,
 ) -> Vec<ToolButton> {
     if surface_w == 0 || surface_h == 0 {
@@ -179,6 +192,7 @@ pub fn toolbar_layout(
     let output_val = output_value(prefs.output).to_string();
     let format_val = prefs.format.as_str().to_ascii_uppercase();
     let location_val = location_value(prefs.location).to_string();
+    let cursor_val = cursor_value(prefs.cursor, frame_cursor).to_string();
 
     // (kind, width, group)
     let specs: Vec<(ToolKind, f32, u8)> = vec![
@@ -240,6 +254,15 @@ pub fn toolbar_layout(
             (k, w, 1)
         },
         {
+            let w = chip_width(font, "Cursor", &cursor_val, 'C');
+            let k = ToolKind::Chip {
+                category: "Cursor",
+                value: cursor_val,
+                shortcut: 'C',
+            };
+            (k, w, 1)
+        },
+        {
             let k = ToolKind::Action {
                 label: "Capture",
                 hint: Hint::Return,
@@ -266,6 +289,7 @@ pub fn toolbar_layout(
         SessionCommand::SetOutput(prefs.output.next()),
         SessionCommand::SetFormat(prefs.format.next()),
         SessionCommand::SetLocation(prefs.location.next()),
+        SessionCommand::SetCursor(!prefs.cursor),
         SessionCommand::Capture,
         SessionCommand::Cancel,
     ];
@@ -317,8 +341,8 @@ pub fn toolbar_layout(
 fn group_at(index: usize) -> Option<u8> {
     match index {
         0..=2 => Some(0),
-        3..=5 => Some(1),
-        6..=7 => Some(2),
+        3..=6 => Some(1),
+        7..=8 => Some(2),
         _ => None,
     }
 }
@@ -897,8 +921,8 @@ mod tests {
 
     #[test]
     fn layout_emits_expected_commands_in_order() {
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance());
-        assert_eq!(layout.len(), 8);
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        assert_eq!(layout.len(), 9);
         assert_eq!(
             layout[0].command,
             SessionCommand::SetMode(CaptureMode::Area)
@@ -911,13 +935,49 @@ mod tests {
             layout[2].command,
             SessionCommand::SetMode(CaptureMode::FullScreen)
         );
-        assert_eq!(layout[6].command, SessionCommand::Capture);
-        assert_eq!(layout[7].command, SessionCommand::Cancel);
+        assert_eq!(layout[6].command, SessionCommand::SetCursor(true));
+        assert_eq!(layout[7].command, SessionCommand::Capture);
+        assert_eq!(layout[8].command, SessionCommand::Cancel);
+    }
+
+    fn cursor_chip(prefs: GraphicalPreferences, frame_cursor: bool) -> (String, SessionCommand) {
+        let layout = toolbar_layout(1920, 1080, prefs, frame_cursor, &appearance());
+        layout
+            .into_iter()
+            .find_map(|b| match b.kind {
+                ToolKind::Chip {
+                    category: "Cursor",
+                    value,
+                    shortcut: 'C',
+                } => Some((value, b.command)),
+                _ => None,
+            })
+            .expect("a Cursor chip")
+    }
+
+    #[test]
+    fn the_cursor_chip_toggles_and_says_when_a_change_waits_for_the_next_shot() {
+        let hidden = prefs();
+        let shown = GraphicalPreferences {
+            cursor: true,
+            ..prefs()
+        };
+        assert_eq!(
+            cursor_chip(hidden, false),
+            ("Off".to_string(), SessionCommand::SetCursor(true))
+        );
+        assert_eq!(
+            cursor_chip(shown, true),
+            ("On".to_string(), SessionCommand::SetCursor(false))
+        );
+        // The screen on show was frozen with the old choice.
+        assert_eq!(cursor_chip(shown, false).0, "On next shot");
+        assert_eq!(cursor_chip(hidden, true).0, "Off next shot");
     }
 
     #[test]
     fn mode_and_location_labels_name_what_they_capture_and_where() {
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance());
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
         let labels: Vec<&str> = layout
             .iter()
             .filter_map(|b| match b.kind {
@@ -1000,7 +1060,7 @@ mod tests {
     fn capture_hint_draws_a_return_arrow_with_the_bundled_font() {
         let appearance = appearance();
         let p = prefs();
-        let layout = toolbar_layout(1920, 1080, p, &appearance);
+        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
         let capture = layout
             .iter()
             .position(|b| b.command == SessionCommand::Capture)
@@ -1028,12 +1088,12 @@ mod tests {
 
     #[test]
     fn layout_is_empty_for_zero_sized_surface() {
-        assert!(toolbar_layout(0, 0, prefs(), &appearance()).is_empty());
+        assert!(toolbar_layout(0, 0, prefs(), false, &appearance()).is_empty());
     }
 
     #[test]
     fn buttons_are_left_to_right_and_non_overlapping() {
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance());
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
         for pair in layout.windows(2) {
             let a_right = pair[0].rect.0 + pair[0].rect.2;
             assert!(pair[1].rect.0 >= a_right, "buttons must not overlap");
@@ -1042,7 +1102,7 @@ mod tests {
 
     #[test]
     fn button_at_hits_each_button_center() {
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance());
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
         for (i, b) in layout.iter().enumerate() {
             let cx = (b.rect.0 + b.rect.2 / 2.0) as f64;
             let cy = (b.rect.1 + b.rect.3 / 2.0) as f64;
@@ -1078,9 +1138,10 @@ mod tests {
                             format,
                             location,
                             mode,
+                            cursor: mode == CaptureMode::Window,
                         };
                         let appearance = appearance();
-                        let layout = toolbar_layout(1920, 1080, p, &appearance);
+                        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
                         let (pm, ox, oy) =
                             render_toolbar(&layout, p, &appearance, 2, None).unwrap();
                         assert!(pm.width() > 0 && pm.height() > 0);
@@ -1096,7 +1157,7 @@ mod tests {
     #[test]
     fn render_toolbar_scales_pixmap_with_buffer_scale() {
         let appearance = appearance();
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance);
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance);
         let (p1, _, _) = render_toolbar(&layout, prefs(), &appearance, 1, None).unwrap();
         let (p2, _, _) = render_toolbar(&layout, prefs(), &appearance, 2, None).unwrap();
         // Doubling the scale roughly doubles each dimension.
@@ -1229,8 +1290,8 @@ family = "JetBrainsMono Nerd Font Mono"
         .unwrap()
         .appearance;
         let default = appearance();
-        let default_layout = toolbar_layout(1920, 1080, prefs(), &default);
-        let themed_layout = toolbar_layout(1920, 1080, prefs(), &themed);
+        let default_layout = toolbar_layout(1920, 1080, prefs(), false, &default);
+        let themed_layout = toolbar_layout(1920, 1080, prefs(), false, &themed);
         let (pm_default, _, _) =
             render_toolbar(&default_layout, prefs(), &default, 1, None).unwrap();
         let (pm_themed, _, _) = render_toolbar(&themed_layout, prefs(), &themed, 1, None).unwrap();
@@ -1242,7 +1303,7 @@ family = "JetBrainsMono Nerd Font Mono"
     fn built_in_active_mode_and_capture_keep_legacy_blue_pills() {
         let appearance = appearance();
         let p = prefs();
-        let layout = toolbar_layout(1920, 1080, p, &appearance);
+        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
         let capture = layout
             .iter()
             .position(|b| b.command == SessionCommand::Capture)
@@ -1274,7 +1335,7 @@ family = "JetBrainsMono Nerd Font Mono"
     fn active_mode_uses_selection_pair_and_capture_uses_on_accent() {
         let appearance = contrast_theme_appearance();
         let p = prefs();
-        let layout = toolbar_layout(1920, 1080, p, &appearance);
+        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
         let capture = layout
             .iter()
             .position(|b| b.command == SessionCommand::Capture)
@@ -1440,7 +1501,7 @@ family = "Roboto"
         ] {
             for scale in [1, 2] {
                 for (state, p, hovered) in states {
-                    let layout = toolbar_layout(1920, 1080, p, &appearance);
+                    let layout = toolbar_layout(1920, 1080, p, false, &appearance);
                     let (bar, _, _) =
                         render_toolbar(&layout, p, &appearance, scale, hovered).unwrap();
                     let pad = 12 * scale as u32;
@@ -1467,7 +1528,7 @@ family = "Roboto"
     fn themed_hover_wash_is_visibly_distinct_from_the_panel() {
         let appearance = sample_theme_appearance();
         let p = prefs();
-        let layout = toolbar_layout(1920, 1080, p, &appearance);
+        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
         let window = 1;
         let (plain, _, _) = render_toolbar(&layout, p, &appearance, 1, None).unwrap();
         let (hovered, _, _) = render_toolbar(&layout, p, &appearance, 1, Some(window)).unwrap();
@@ -1483,7 +1544,7 @@ family = "Roboto"
     fn hover_wash_skips_selected_and_capture_and_redraws_inactive() {
         let appearance = contrast_theme_appearance();
         let p = prefs();
-        let layout = toolbar_layout(1920, 1080, p, &appearance);
+        let layout = toolbar_layout(1920, 1080, p, false, &appearance);
         let capture = layout
             .iter()
             .position(|b| b.command == SessionCommand::Capture)
@@ -1514,7 +1575,7 @@ family = "Roboto"
     #[test]
     fn hit_testing_uses_the_same_font_as_layout() {
         let appearance = appearance();
-        let layout = toolbar_layout(1920, 1080, prefs(), &appearance);
+        let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance);
         for (i, button) in layout.iter().enumerate() {
             let cx = (button.rect.0 + button.rect.2 / 2.0) as f64;
             let cy = (button.rect.1 + button.rect.3 / 2.0) as f64;

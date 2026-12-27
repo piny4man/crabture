@@ -149,6 +149,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `O`: Cycle output between clipboard, save, and copy plus save.
 - `L`: Cycle save location between screenshots directory and current directory.
 - `P`: Toggle PNG/JPG format.
+- `C` or the `CURSOR` button: Toggle whether the pointer is drawn into captures (off by default). The frame on screen was already captured, so the change applies from the next time crabture opens; the button shows `ON NEXT SHOT` or `OFF NEXT SHOT` until then. The choice is saved even if you cancel, and `--select` uses it too.
 - `Enter`: Confirm the current mode's target.
 - `Escape`, right-click, or `CANCEL`: Exit without writing files or changing the clipboard.
 
@@ -170,7 +171,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 
 ## Appearance
 
-Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading.
+Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location/cursor stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading.
 
 Without that file, crabture keeps the built-in dark toolbar palette and bundled Roboto Medium. An explicit `[appearance] theme_file` opts into a Swatches v1 theme. Relative paths resolve against the appearance file's directory; `~/` expands to `$HOME`.
 

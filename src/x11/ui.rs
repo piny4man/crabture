@@ -105,6 +105,8 @@ pub struct Ui {
     toolbar: Option<Toolbar>,
     toolbar_generation: u64,
     outcome: Option<Outcome>,
+    /// Whether the frozen screen on show has the pointer drawn in.
+    frame_cursor: bool,
 }
 
 impl Ui {
@@ -132,7 +134,9 @@ impl Ui {
                 window_target: None,
             })
             .collect();
+        let frame_cursor = matches!(purpose, Purpose::Hud(p) if p.cursor);
         let mut ui = Self {
+            frame_cursor,
             purpose,
             appearance,
             scale: scale.max(1),
@@ -168,7 +172,8 @@ impl Ui {
         }
     }
 
-    fn preferences(&self) -> Option<GraphicalPreferences> {
+    /// The toolbar's preferences as they stand, or `None` for `--select`.
+    pub fn preferences(&self) -> Option<GraphicalPreferences> {
         match self.purpose {
             Purpose::Hud(preferences) => Some(preferences),
             Purpose::Select => None,
@@ -194,6 +199,7 @@ impl Ui {
             w as usize / self.scale,
             h as usize / self.scale,
             preferences,
+            self.frame_cursor,
             &self.appearance,
         )
     }
@@ -386,6 +392,7 @@ impl Ui {
             SessionCommand::SetOutput(output) => preferences.output = output,
             SessionCommand::SetFormat(format) => preferences.format = format,
             SessionCommand::SetLocation(location) => preferences.location = location,
+            SessionCommand::SetCursor(cursor) => preferences.cursor = cursor,
             SessionCommand::Cancel => self.outcome = Some(Outcome::Cancelled),
             SessionCommand::Capture => {
                 // The pointer may have left the monitor with the selection.
@@ -692,7 +699,7 @@ mod tests {
             Vec::new(),
             (0, 0),
         );
-        let layout = render::toolbar_layout(1200, 800, preferences, &Appearance::bundled());
+        let layout = render::toolbar_layout(1200, 800, preferences, false, &Appearance::bundled());
         let cancel = layout
             .iter()
             .find(|b| b.command == SessionCommand::Cancel)

@@ -17,6 +17,7 @@ use crate::appearance::Appearance;
 use crate::open::WindowRect;
 use crate::perf;
 use crate::scene::{self, Rect, Scene};
+use crate::session::GraphicalPreferences;
 use crate::{LogicalOutput, OutputSnapshot};
 use anyhow::{Context, Result, bail};
 use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -29,6 +30,7 @@ use x11rb::connection::Connection as _;
 use x11rb::image::{BitsPerPixel, Image, ImageOrder, PixelLayout, ScanlinePad};
 use x11rb::protocol::Event;
 use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, Cursor,
     EventMask, Gcontext, GrabMode, GrabStatus, MapState, Screen, StackMode, Window, WindowClass,
@@ -71,9 +73,11 @@ impl X11 {
         })
     }
 
-    /// Copy every monitor at physical resolution.
+    /// Copy every monitor at physical resolution, with the pointer drawn in
+    /// when `cursor` is set and the server can show it.
     #[hotpath::measure(impl_type = "X11")]
-    pub fn capture_outputs(&self) -> Result<Vec<OutputSnapshot>> {
+    pub fn capture_outputs(&self, cursor: bool) -> Result<Vec<OutputSnapshot>> {
+        let cursor = if cursor { self.cursor_picture() } else { None };
         self.monitors()?
             .into_iter()
             .map(|(name, (x, y), (width, height))| {
@@ -88,6 +92,10 @@ impl X11 {
                 .with_context(|| format!("failed to capture monitor {name}"))?;
                 let image =
                     image.convert(ScanlinePad::Pad32, BitsPerPixel::B32, ImageOrder::LsbFirst);
+                let mut image = decode_image(image.data(), self.layout, width, height)?;
+                if let Some(cursor) = &cursor {
+                    draw_cursor(&mut image, (x, y), cursor);
+                }
                 Ok(OutputSnapshot {
                     logical: LogicalOutput {
                         name,
@@ -96,10 +104,26 @@ impl X11 {
                         width,
                         height,
                     },
-                    image: decode_image(image.data(), self.layout, width, height)?,
+                    image,
                 })
             })
             .collect()
+    }
+
+    /// The pointer's current image, placed in root coordinates.  `None` when
+    /// the server has no XFixes, so the capture goes on without it.
+    fn cursor_picture(&self) -> Option<CursorPicture> {
+        // XFixes answers nothing before its version is asked.
+        self.conn.xfixes_query_version(4, 0).ok()?.reply().ok()?;
+        let reply = self.conn.xfixes_get_cursor_image().ok()?.reply().ok()?;
+        Some(CursorPicture {
+            origin: (
+                i32::from(reply.x) - i32::from(reply.xhot),
+                i32::from(reply.y) - i32::from(reply.yhot),
+            ),
+            size: (u32::from(reply.width), u32::from(reply.height)),
+            pixels: reply.cursor_image,
+        })
     }
 
     /// The active monitors, clipped to the root window.  Mirrored monitors
@@ -239,7 +263,7 @@ impl X11 {
         snapshots: &[OutputSnapshot],
         window_rects: Vec<WindowRect>,
         measure: bool,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Option<GraphicalPreferences>)> {
         let pointer = self.conn.query_pointer(self.screen.root)?.reply()?;
         let mut ui = Ui::new(
             purpose,
@@ -271,7 +295,8 @@ impl X11 {
         // this fails, the server does it when the connection closes.
         self.release(&windows).ok();
         result?;
-        Ok(ui.into_outcome())
+        let shown = ui.preferences();
+        Ok((ui.into_outcome(), shown))
     }
 
     fn run_events(
@@ -636,6 +661,39 @@ fn composite(
     out
 }
 
+/// The pointer as XFixes shows it: premultiplied ARGB rows of `size`, whose
+/// top-left pixel is at `origin` in root coordinates.
+struct CursorPicture {
+    origin: (i32, i32),
+    size: (u32, u32),
+    pixels: Vec<u32>,
+}
+
+/// Blend `cursor` onto the snapshot of the monitor at `monitor` (its root
+/// origin).  Whatever part of it lies off the monitor is dropped.
+fn draw_cursor(image: &mut image::RgbaImage, monitor: (i32, i32), cursor: &CursorPicture) {
+    let (width, height) = cursor.size;
+    for (i, &over) in cursor
+        .pixels
+        .iter()
+        .enumerate()
+        .take((width * height) as usize)
+    {
+        let (cx, cy) = (i as u32 % width, i as u32 / width);
+        let x = cursor.origin.0 + cx as i32 - monitor.0;
+        let y = cursor.origin.1 + cy as i32 - monitor.1;
+        let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+            continue;
+        };
+        if x >= image.width() || y >= image.height() || over >> 24 == 0 {
+            continue;
+        }
+        let under = image.get_pixel_mut(x, y);
+        let [_, r, g, b] = blend(over, [under[0], under[1], under[2]]).to_be_bytes();
+        *under = image::Rgba([r, g, b, u8::MAX]);
+    }
+}
+
 /// One premultiplied ARGB pixel over an opaque RGB one, as `0x00RRGGBB`.
 fn blend(over: u32, under: [u8; 3]) -> u32 {
     let [alpha, r, g, b] = over.to_be_bytes();
@@ -666,6 +724,30 @@ mod tests {
         assert_eq!(blend(0xff11_2233, [10, 20, 30]), 0x0011_2233);
         // 60% black leaves 40% of the screen.
         assert_eq!(blend(0x9900_0000, [255, 100, 0]), 0x0066_2800);
+    }
+
+    #[test]
+    fn the_cursor_is_drawn_where_the_pointer_is_on_each_monitor() {
+        let grey = image::Rgba([10, 20, 30, 255]);
+        // A 2x2 cursor whose top-left pixel is opaque red and the rest clear,
+        // at root (99, 0): it hangs one pixel off the monitor's left edge.
+        let cursor = CursorPicture {
+            origin: (99, 0),
+            size: (2, 2),
+            pixels: vec![0x0000_0000, 0xffff_0000, 0x0000_0000, 0x8000_0080],
+        };
+        let mut screen = image::RgbaImage::from_pixel(3, 2, grey);
+        draw_cursor(&mut screen, (100, 0), &cursor);
+        assert_eq!(screen.get_pixel(0, 0), &image::Rgba([255, 0, 0, 255]));
+        // Half-transparent blue over grey.
+        assert_eq!(screen.get_pixel(0, 1), &image::Rgba([5, 10, 143, 255]));
+        assert_eq!(screen.get_pixel(1, 0), &grey);
+        assert_eq!(screen.get_pixel(2, 1), &grey);
+
+        // A monitor the pointer is not on is left alone.
+        let mut other = image::RgbaImage::from_pixel(3, 2, grey);
+        draw_cursor(&mut other, (0, 0), &cursor);
+        assert!(other.pixels().all(|p| *p == grey));
     }
 
     #[test]
