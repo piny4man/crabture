@@ -162,6 +162,42 @@ remain the floor. These are projections from the spans above, not
 measurements. Each fix PR should re-run the cold/warm `--measure` batches
 and the feedback sessions.
 
+## Two outputs (2026-12-27)
+
+Re-measured on 0.4.1 in the performance profile on AC, with an external
+2560×1440 143.9 Hz monitor next to eDP-1. The numbers above are for eDP-1 alone,
+so the two sets are not directly comparable.
+
+1. **Outputs were captured one after another.** `capture_all_outputs` took
+   ~52 ms and the first frame, already painted, waited ~26 ms for it in
+   `OpenGate::wait` (medians of 10 warm reports). *Fix:* `map_concurrently`
+   captures every output at once; the new `capture_output` span reports each
+   one. Interleaved `--measure` opens, `first-content-present` median / p95:
+
+   | | n per side | one by one | concurrent |
+   | --- | --- | --- | --- |
+   | warm | 30 | 77.7 / 86.2 ms | 69.2 / 77.9 ms |
+   | cold | 21 | 76.2 / 84.4 ms | 75.9 / 84.5 ms |
+
+   **Only warm opens gain.** A separate cold run of 30 per side agreed
+   (79.5 against 79.7 ms median). With one output nothing changes.
+
+2. **A shorter capture does not shorten a cold open.** In cold reports (6 per
+   side) the concurrent capture ends ~9 ms sooner (52 → 43 ms), but
+   `hud::connect` grows from 15 to 29 ms and `enumerate_window_rects` from 22
+   to 37 ms, although its two `hyprctl` calls take ~8 ms on an idle
+   compositor. This suggests the requests queue in Hyprland behind the
+   screencopies. Connecting the HUD before starting the captures was tried and
+   changed nothing (76.1 ms cold, 69.4 ms warm), so it was dropped. What
+   limits the cold open is still unknown.
+
+3. **The first paint is mostly page faults.** `scene::paint` totals ~27 ms per
+   open, 18 ms of it the first fill of eDP-1. In a standalone test, filling a
+   fresh 2880×1800 shared buffer took 9.8 ms and 5063 page faults; refilling it
+   took 1.0 ms. Not fixed: candidates are pre-faulting the buffers on another
+   thread, or a single-pixel buffer scaled by `wp_viewporter` for the
+   plain tint.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

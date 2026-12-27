@@ -133,7 +133,8 @@ at least 30 samples.
 
 ## What is instrumented
 
-- Open: `capture_all_outputs` (screencopy freeze), `capture_fullscreen`,
+- Open: `capture_all_outputs` (screencopy freeze), `capture_output` (one call
+  per output, overlapping), `capture_fullscreen`,
   `enumerate_window_rects`, `load_graphical_preferences`,
   `load_runtime_appearance` → `appearance::{load_from_default_path,
   load_from_path, load_optional_theme, load_font, font_from_path,

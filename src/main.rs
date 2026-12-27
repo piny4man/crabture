@@ -570,25 +570,9 @@ fn capture_all_outputs() -> Result<Vec<OutputSnapshot>> {
     // Try wlroots screencopy first — accurate physical resolution per output.
     if let Ok(conn) = libwayshot_xcap::WayshotConnection::new() {
         let outputs = conn.get_all_outputs();
-        let shots: Vec<_> = outputs
-            .iter()
-            .filter_map(|output| {
-                let image = conn
-                    .screenshot_single_output(output, false)
-                    .ok()?
-                    .into_rgba8();
-                let region = output.logical_region.inner;
-                Some(OutputSnapshot {
-                    logical: LogicalOutput {
-                        name: output.name.clone(),
-                        x: region.position.x,
-                        y: region.position.y,
-                        width: region.size.width,
-                        height: region.size.height,
-                    },
-                    image,
-                })
-            })
+        let shots: Vec<_> = map_concurrently(outputs, |output| capture_output(&conn, output))
+            .into_iter()
+            .flatten()
             .collect();
         if !shots.is_empty() {
             return Ok(shots);
@@ -618,6 +602,48 @@ fn capture_all_outputs() -> Result<Vec<OutputSnapshot>> {
         bail!("no monitors found");
     }
     Ok(shots)
+}
+
+/// Screencopy one output, or `None` when the compositor refuses it.
+#[hotpath::measure]
+fn capture_output(
+    conn: &libwayshot_xcap::WayshotConnection,
+    output: &libwayshot_xcap::output::OutputInfo,
+) -> Option<OutputSnapshot> {
+    let image = conn
+        .screenshot_single_output(output, false)
+        .ok()?
+        .into_rgba8();
+    let region = output.logical_region.inner;
+    Some(OutputSnapshot {
+        logical: LogicalOutput {
+            name: output.name.clone(),
+            x: region.position.x,
+            y: region.position.y,
+            width: region.size.width,
+            height: region.size.height,
+        },
+        image,
+    })
+}
+
+/// Run `f` on every item at once, returning the results in item order.
+fn map_concurrently<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let f = &f;
+    thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .iter()
+            .map(|item| scope.spawn(move || f(item)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
+            .collect()
+    })
 }
 
 fn select_area() -> Result<image::RgbaImage> {
@@ -1540,6 +1566,28 @@ mod tests {
             },
             image,
         }
+    }
+
+    #[test]
+    fn map_concurrently_overlaps_items_and_keeps_their_order() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        // Each item waits until both have started, which only happens when
+        // they overlap; run one by one, the first times out.
+        let started = (Mutex::new(0), Condvar::new());
+        let results = map_concurrently(&[1, 2], |item| {
+            let (count, changed) = &started;
+            let mut count = count.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (_count, wait) = changed
+                .wait_timeout_while(count, Duration::from_secs(5), |count| *count < 2)
+                .unwrap();
+            (*item, !wait.timed_out())
+        });
+
+        assert_eq!(results, [(1, true), (2, true)]);
     }
 
     #[test]
