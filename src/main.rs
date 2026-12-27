@@ -29,7 +29,7 @@ mod x11;
 
 use frame::{FrozenFrame, RawFrame};
 use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
-use open::OpenGate;
+use open::{CaptureSignal, OpenGate};
 use session::{
     AreaSelection, CaptureSession, FullScreenSelection, GraphicalFormat, GraphicalPreferences,
     OutputDestination, SaveLocationChoice, SessionCommand, SessionOutcome, WindowSelection,
@@ -648,15 +648,10 @@ fn run_interactive(shot_dir: &Path, format: &str) -> Result<()> {
         _ => SaveHow::CopyAndSave,
     };
 
-    // Countdown
-    if delay > 0 {
-        countdown(delay);
-    }
-
-    let img = match kind {
-        CaptureKind::Selection => select_area()?,
-        other => capture(other)?,
-    };
+    let img = after_countdown(delay, countdown, || match kind {
+        CaptureKind::Selection => select_area(),
+        other => capture(other),
+    })?;
     save_screenshot(&img, how, shot_dir, format)
 }
 
@@ -799,22 +794,60 @@ fn map_concurrently<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -
     })
 }
 
+/// Wait out a `delay` with `countdown`, then `capture`: the screen is frozen
+/// when the countdown ends, not when it starts.
+fn after_countdown<T>(delay: u64, countdown: impl FnOnce(u64), capture: impl FnOnce() -> T) -> T {
+    if delay > 0 {
+        countdown(delay);
+    }
+    capture()
+}
+
 fn select_area() -> Result<image::RgbaImage> {
     if detect_backend()? == Backend::X11 {
         return select_x11_area();
     }
+    let appearance = load_runtime_appearance();
+    select_frozen(
+        |gate, start| overlay::run_selection_overlay(appearance, gate, start),
+        |signal| {
+            let mut signal = Some(signal);
+            capture_all_outputs(|frozen| {
+                if let Some(signal) = signal.take() {
+                    signal.finish(Some(frozen));
+                }
+            })
+        },
+    )
+}
 
-    // 1. Capture every monitor at physical resolution before showing the
-    //    overlay (so the overlay itself is not in any screenshot).
-    let all_screenshots = capture_all_outputs(|_| {})?;
-
-    // 2. Run the Wayland layer-shell overlay for area selection.
-    //    Returns (selection, surface_logical_size, output_name).
-    let (selection, surf_size, output_name) =
-        overlay::run_selection_overlay(load_runtime_appearance())
-            .context("area selection failed")?;
-
-    selection_image(&all_screenshots, (selection, surf_size, output_name))
+/// Run a `--select` overlay over the frozen screen and crop its selection
+/// from it.  Like the HUD, the overlay starts `capture` once its surfaces
+/// exist and shows the frames it copied; the gate holds its first commit
+/// until then, so it never appears in the snapshots.
+fn select_frozen(
+    overlay: impl FnOnce(OpenGate, &mut dyn FnMut()) -> Result<overlay::OverlayResult>,
+    capture: impl FnOnce(CaptureSignal) -> Result<Vec<OutputSnapshot>> + Send + 'static,
+) -> Result<image::RgbaImage> {
+    let (gate, signal) = OpenGate::new();
+    let mut start = Some((signal, capture));
+    let mut running = None;
+    let result = overlay(gate, &mut || {
+        if let Some((signal, capture)) = start.take() {
+            // Without a finished copy the signal is dropped, which counts as
+            // a failed capture.
+            running = Some(thread::spawn(move || capture(signal)));
+        }
+    });
+    let Some(running) = running else {
+        result.context("area selection failed")?;
+        bail!("the selection overlay never started the screen capture");
+    };
+    // A failed capture closes the overlay before it shows; report that first.
+    let snapshots = running
+        .join()
+        .map_err(|_| anyhow!("screen capture panicked"))??;
+    selection_image(&snapshots, result.context("area selection failed")?)
 }
 
 fn select_x11_area() -> Result<image::RgbaImage> {
@@ -1763,6 +1796,90 @@ mod tests {
             },
             image,
         }
+    }
+
+    fn frozen(output: &str) -> FrozenFrame {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        FrozenFrame {
+            output: output.into(),
+            memory: std::fs::File::from(
+                memfd_create("crabture-test", MemfdFlags::CLOEXEC).unwrap(),
+            ),
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: wayland_client::protocol::wl_shm::Format::Xrgb8888,
+        }
+    }
+
+    #[test]
+    fn select_shows_and_crops_the_frozen_screen() {
+        let frozen_shade = image::Rgba([7, 0, 0, 255]);
+        let image = select_frozen(
+            |mut gate, start| {
+                start();
+                assert!(gate.wait().is_some(), "the capture finished");
+                assert!(
+                    gate.take_frozen("DP-1").is_some(),
+                    "the overlay shows the copied frame"
+                );
+                Ok((Some((10, 10, 20, 20)), (100, 100), Some("DP-1".into())))
+            },
+            move |signal| {
+                signal.finish(Some(vec![frozen("DP-1")]));
+                Ok(vec![snapshot(
+                    "DP-1",
+                    0,
+                    0,
+                    image::RgbaImage::from_pixel(100, 100, frozen_shade),
+                )])
+            },
+        )
+        .unwrap();
+        assert_eq!(image.dimensions(), (20, 20));
+        assert_eq!(*image.get_pixel(0, 0), frozen_shade);
+    }
+
+    #[test]
+    fn select_reports_a_failed_capture_before_the_overlay() {
+        let error = select_frozen(
+            |mut gate, start| {
+                start();
+                assert!(gate.wait().is_none(), "a failed capture never opens");
+                Ok((None, (0, 0), None))
+            },
+            |signal| {
+                signal.finish(None);
+                bail!("screencopy refused")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "screencopy refused");
+    }
+
+    #[test]
+    fn a_delayed_capture_freezes_when_the_countdown_ends() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let shot = after_countdown(
+            5,
+            |secs| order.borrow_mut().push(format!("countdown {secs}")),
+            || {
+                order.borrow_mut().push("capture".to_string());
+                42
+            },
+        );
+        assert_eq!(shot, 42);
+        assert_eq!(*order.borrow(), ["countdown 5", "capture"]);
+
+        order.borrow_mut().clear();
+        after_countdown(
+            0,
+            |_| panic!("no delay, no countdown"),
+            || {
+                order.borrow_mut().push("capture".to_string());
+            },
+        );
+        assert_eq!(*order.borrow(), ["capture"]);
     }
 
     #[test]

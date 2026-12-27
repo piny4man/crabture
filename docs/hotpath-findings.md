@@ -231,6 +231,29 @@ therefore placed with the first commit but desynchronized, and its buffer is
 attached once that frame is out: for one refresh the HUD tints the live
 screen, as before.
 
+## Frozen frame under `--select` (NUKE-319, 2026-12-27)
+
+`--select` now uses the HUD's open path. The screencopy runs alongside the
+overlay's configure roundtrip and the frozen frame goes on a subsurface.
+Before, it captured every output first and only then opened a live
+overlay. `--measure` is HUD-only, so each open was started with
+`CRABTURE_PERF=1 crabture --select` and cancelled with `wtype -k Escape` once
+`first-content-present` was printed. eDP-1 alone, 2880×1800 at scale 1.5,
+interleaved cold opens, n = 20 per row:
+
+| | median / p95 |
+| --- | --- |
+| `main` (capture, then overlay) | 68.5 / 74.0 ms |
+| frozen open path | 45.4 / 56.1 ms |
+
+The hotpath report (one profiled open each) shows where the time went. On
+`main`, `capture_all_outputs` (21 ms) runs before `run_selection_overlay`.
+On the branch it is off the open path: the overlay waits 2 ms in
+`OpenGate::wait`. The NUKE-319 budget is p95 ≤ 85 ms. Drag feedback
+(`select-drag-input-to-present`) was not measured: injecting pointer drags
+needs `ydotoold`. The drag repaints only the overlay surface; the frozen
+subsurface is desynchronized and never committed again.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

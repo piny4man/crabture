@@ -67,7 +67,8 @@ impl OpenGate {
         )
     }
 
-    /// A gate with no capture to wait for (the legacy `--select` overlay).
+    /// A gate with no capture to wait for.
+    #[cfg(test)]
     pub fn open(window_rects: Vec<WindowRect>) -> Self {
         Self {
             capture: Capture::Done(Vec::new()),
