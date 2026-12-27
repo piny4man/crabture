@@ -53,13 +53,6 @@ cargo build --release
 # binary at target/release/crabture
 ```
 
-### Arch Linux (AUR)
-
-```sh
-# Using an AUR helper
-paru -S crabture-git
-```
-
 ### Build dependencies
 
 These are only needed when **building from source**. Prebuilt binaries from the
@@ -162,14 +155,15 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 ## Platform Notes
 
 - Wayland wlroots compositors use `libwayshot-xcap` for physical-resolution monitor capture and overlay exclusion. Hyprland window capture uses compositor window metadata when available.
-- X11 and non-wlroots environments fall back through `xcap` where available. If true window capture is unavailable, use area or full-screen capture instead.
+- X11 sessions get the same graphical UI and `--select`, drawn over a frozen copy of the screen, so no compositing manager is needed. crabture uses X11 when no Wayland compositor answers and `DISPLAY` is set. Window capture crops the frozen screen, so anything covering the window is included.
+- Direct commands on X11 and non-wlroots compositors capture through `xcap`. If window capture is unavailable, use area or full-screen capture instead.
 - Fractional scaling is handled by mapping logical overlay coordinates to physical screenshots; verify scaled and multi-monitor setups with `--list-monitors` if targeting looks unexpected.
 - Clipboard output is preserved after the UI exits by a short-lived background clipboard owner process.
 
 ## Manual Verification Notes
 
 - Wayland: verify area, window, and full-screen capture on the active compositor; confirm the overlay/HUD is absent from saved and copied images.
-- X11: verify direct capture commands and graphical fallbacks; confirm unsupported window targeting errors suggest area or full-screen capture.
+- X11: verify area, window, and full-screen capture in the graphical UI, `--select`, and the direct capture commands; confirm the keyboard and pointer work normally after the overlay closes.
 - Scaling: verify area crops on 1x, integer-scaled, and fractional-scaled displays.
 - Multi-monitor: verify `SCREEN`/`F` captures the intended output and `--list-monitors` reports usable monitor identities.
 - Clipboard: verify copied images remain pasteable after the main `crabture` process exits.

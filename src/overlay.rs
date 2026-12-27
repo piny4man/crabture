@@ -5,6 +5,9 @@
 //! selected rectangle is shown as a clear (transparent) area with a white
 //! border so the user can see the content underneath.
 //! Pointer click-drag selects the area; Escape or right-click cancels.
+//!
+//! The geometry and command helpers are shared with the X11 overlay in
+//! [`crate::x11`].
 
 use crate::appearance::{Appearance, ColorSet, FontKey};
 use crate::open::{CaptureDone, OpenGate, WindowRect};
@@ -57,7 +60,7 @@ use wayland_protocols::wp::presentation_time::client::{
 };
 
 /// Selection area: fully transparent so desktop shows through.
-const CLEAR_PIXEL: u32 = 0x0000_0000;
+pub(crate) const CLEAR_PIXEL: u32 = 0x0000_0000;
 
 /// A rectangle in logical surface coordinates: (x, y, width, height).
 pub type SelectionRect = (u32, u32, u32, u32);
@@ -76,7 +79,7 @@ pub fn selection_rect_from_drag(start: (f64, f64), current: (f64, f64)) -> Selec
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResizeHandle {
+pub(crate) enum ResizeHandle {
     North,
     South,
     East,
@@ -88,7 +91,7 @@ enum ResizeHandle {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AreaDrag {
+pub(crate) enum AreaDrag {
     Drawing,
     Moving {
         original: SelectionRect,
@@ -103,7 +106,7 @@ enum AreaDrag {
 const MIN_SELECTION_SIZE: u32 = 8;
 const HANDLE_HIT_SIZE: i32 = 10;
 
-fn clamp_selection_rect(rect: SelectionRect, surface_size: (u32, u32)) -> SelectionRect {
+pub(crate) fn clamp_selection_rect(rect: SelectionRect, surface_size: (u32, u32)) -> SelectionRect {
     let (surface_w, surface_h) = surface_size;
     let w = rect.2.max(MIN_SELECTION_SIZE).min(surface_w.max(1));
     let h = rect.3.max(MIN_SELECTION_SIZE).min(surface_h.max(1));
@@ -114,7 +117,7 @@ fn clamp_selection_rect(rect: SelectionRect, surface_size: (u32, u32)) -> Select
 }
 
 #[hotpath::measure]
-fn move_selection_rect(
+pub(crate) fn move_selection_rect(
     rect: SelectionRect,
     delta: (i32, i32),
     surface_size: (u32, u32),
@@ -126,7 +129,7 @@ fn move_selection_rect(
 }
 
 #[hotpath::measure]
-fn resize_selection_rect(
+pub(crate) fn resize_selection_rect(
     rect: SelectionRect,
     handle: ResizeHandle,
     pointer: (i32, i32),
@@ -177,7 +180,7 @@ fn resize_selection_rect(
     )
 }
 
-fn hit_resize_handle(rect: SelectionRect, point: (i32, i32)) -> Option<ResizeHandle> {
+pub(crate) fn hit_resize_handle(rect: SelectionRect, point: (i32, i32)) -> Option<ResizeHandle> {
     let left = rect.0 as i32;
     let top = rect.1 as i32;
     let right = rect.0 as i32 + rect.2 as i32;
@@ -204,7 +207,7 @@ fn hit_resize_handle(rect: SelectionRect, point: (i32, i32)) -> Option<ResizeHan
     }
 }
 
-fn point_in_rect(rect: SelectionRect, point: (i32, i32)) -> bool {
+pub(crate) fn point_in_rect(rect: SelectionRect, point: (i32, i32)) -> bool {
     point.0 >= rect.0 as i32
         && point.0 <= (rect.0 + rect.2) as i32
         && point.1 >= rect.1 as i32
@@ -234,7 +237,7 @@ fn capture_full_screen_command(
     SessionCommand::CaptureFullScreen(FullScreenSelection { output_name }, preferences)
 }
 
-fn capture_window_command(
+pub(crate) fn capture_window_command(
     point: (u32, u32),
     surface_size: (u32, u32),
     output_name: Option<String>,
@@ -250,7 +253,7 @@ fn capture_window_command(
     )
 }
 
-fn mode_selection_command(
+pub(crate) fn mode_selection_command(
     mode: CaptureMode,
     output_name: Option<String>,
     preferences: GraphicalPreferences,
@@ -266,7 +269,7 @@ fn mode_selection_command(
     }
 }
 
-fn confirmed_capture_command(
+pub(crate) fn confirmed_capture_command(
     preferences: GraphicalPreferences,
     selection: Option<SelectionRect>,
     window_target: Option<(u32, u32)>,
@@ -284,7 +287,7 @@ fn confirmed_capture_command(
     }
 }
 
-fn shortcut_session_command(
+pub(crate) fn shortcut_session_command(
     keysym: Keysym,
     output_name: Option<String>,
     preferences: GraphicalPreferences,
@@ -1482,7 +1485,7 @@ fn scaled_rect(rect: Option<SelectionRect>, scale: usize) -> Option<SelectionRec
 
 /// The area selection as drawn into a `w`×`h` buffer: a cleared interior with
 /// a 1 logical px border.  All inputs are physical.
-fn selection_outline(
+pub(crate) fn selection_outline(
     start: Option<(f64, f64)>,
     current: Option<(f64, f64)>,
     selection: Option<SelectionRect>,
@@ -1510,7 +1513,7 @@ fn selection_outline(
 /// coordinates (its origin may be negative if the window extends off the
 /// output's top/left); it is scaled to physical pixels and clamped to the
 /// `w`×`h` buffer.
-fn window_highlight_outline(
+pub(crate) fn window_highlight_outline(
     rect: (i32, i32, u32, u32),
     w: usize,
     h: usize,
@@ -1535,7 +1538,11 @@ fn window_highlight_outline(
 }
 
 /// The window-mode crosshair at a physical `point`.
-fn window_target_crosshair(point: (usize, usize), scale: usize, color: u32) -> Crosshair {
+pub(crate) fn window_target_crosshair(
+    point: (usize, usize),
+    scale: usize,
+    color: u32,
+) -> Crosshair {
     Crosshair {
         x: point.0,
         y: point.1,
@@ -1550,7 +1557,7 @@ fn window_target_crosshair(point: (usize, usize), scale: usize, color: u32) -> C
 /// in capture-selection order; `origin` is the overlay output's logical
 /// position.  Mirrors the capture's "first window containing the point" rule so
 /// the highlight matches what will be captured.
-fn window_rect_at_point(
+pub(crate) fn window_rect_at_point(
     window_rects: &[(i32, i32, u32, u32)],
     origin: (i32, i32),
     point: (f64, f64),
