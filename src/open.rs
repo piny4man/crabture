@@ -6,8 +6,10 @@
 //! show anything until every output has been copied, or the toolbar could end
 //! up in the screenshot.  [`OpenGate`]
 //! enforces that: attaching an overlay buffer takes a [`CaptureDone`] proof,
-//! and the only way to get one is [`OpenGate::wait`].
+//! and the only way to get one is [`OpenGate::wait`].  The capture also hands
+//! the gate the copied frames, which the overlay shows under its tint.
 
+use crate::frame::FrozenFrame;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -22,17 +24,20 @@ pub struct CaptureDone(());
 /// Reports the end of the freeze capture to its [`OpenGate`].  Dropping it
 /// without [`finish`](Self::finish) (e.g. the capture thread panicked) counts
 /// as a failed capture.
-pub struct CaptureSignal(mpsc::Sender<bool>);
+pub struct CaptureSignal(mpsc::Sender<Option<Vec<FrozenFrame>>>);
 
 impl CaptureSignal {
-    pub fn finish(self, ok: bool) {
-        let _ = self.0.send(ok);
+    /// Report the end of the capture: the copied frames, or `None` when it
+    /// failed.
+    pub fn finish(self, frozen: Option<Vec<FrozenFrame>>) {
+        let _ = self.0.send(frozen);
     }
 }
 
 enum Capture {
-    Pending(mpsc::Receiver<bool>),
-    Done,
+    Pending(mpsc::Receiver<Option<Vec<FrozenFrame>>>),
+    /// The frames not yet handed to an overlay.
+    Done(Vec<FrozenFrame>),
     Failed,
 }
 
@@ -65,7 +70,7 @@ impl OpenGate {
     /// A gate with no capture to wait for (the legacy `--select` overlay).
     pub fn open(window_rects: Vec<WindowRect>) -> Self {
         Self {
-            capture: Capture::Done,
+            capture: Capture::Done(Vec::new()),
             window_rects: WindowRects::Ready(window_rects),
         }
     }
@@ -82,11 +87,11 @@ impl OpenGate {
     pub fn wait(&mut self) -> Option<CaptureDone> {
         if let Capture::Pending(rx) = &self.capture {
             self.capture = match rx.recv() {
-                Ok(true) => Capture::Done,
-                Ok(false) | Err(_) => Capture::Failed,
+                Ok(Some(frozen)) => Capture::Done(frozen),
+                Ok(None) | Err(_) => Capture::Failed,
             };
         }
-        if !matches!(self.capture, Capture::Done) {
+        if !matches!(self.capture, Capture::Done(_)) {
             return None;
         }
         if let WindowRects::Pending(_) = self.window_rects {
@@ -106,9 +111,18 @@ impl OpenGate {
         matches!(self.capture, Capture::Failed)
     }
 
+    /// The frame copied from `output`, once, after the gate has opened.
+    pub fn take_frozen(&mut self, output: &str) -> Option<FrozenFrame> {
+        let Capture::Done(frames) = &mut self.capture else {
+            return None;
+        };
+        let index = frames.iter().position(|frame| frame.output == output)?;
+        Some(frames.swap_remove(index))
+    }
+
     /// The enumerated windows, once, after the gate has opened.
     pub fn take_window_rects(&mut self) -> Option<Vec<WindowRect>> {
-        if !matches!(self.capture, Capture::Done)
+        if !matches!(self.capture, Capture::Done(_))
             || matches!(self.window_rects, WindowRects::Pending(_))
         {
             return None;
@@ -132,7 +146,7 @@ mod tests {
         let start = Instant::now();
         let capture = thread::spawn(move || {
             thread::sleep(Duration::from_millis(60));
-            signal.finish(true);
+            signal.finish(Some(Vec::new()));
         });
         assert!(gate.wait().is_some());
         assert!(start.elapsed() >= Duration::from_millis(60));
@@ -145,7 +159,7 @@ mod tests {
     #[test]
     fn a_failed_capture_never_opens_the_gate() {
         let (mut gate, signal) = OpenGate::new();
-        signal.finish(false);
+        signal.finish(None);
         assert!(gate.wait().is_none());
         assert!(gate.failed());
         assert!(gate.wait().is_none());
@@ -164,10 +178,37 @@ mod tests {
         let (mut gate, signal) = OpenGate::new();
         gate.set_window_rects(thread::spawn(|| vec![(1, 2, 3, 4)]));
         assert_eq!(gate.take_window_rects(), None, "not before the gate opens");
-        signal.finish(true);
+        signal.finish(Some(Vec::new()));
         gate.wait().unwrap();
         assert_eq!(gate.take_window_rects(), Some(vec![(1, 2, 3, 4)]));
         assert_eq!(gate.take_window_rects(), None);
+    }
+
+    fn frozen(output: &str) -> FrozenFrame {
+        use rustix::fs::{MemfdFlags, memfd_create};
+        FrozenFrame {
+            output: output.into(),
+            memory: memfd_create("crabture-test", MemfdFlags::CLOEXEC)
+                .unwrap()
+                .into(),
+            width: 1,
+            height: 1,
+            stride: 4,
+            format: wayland_client::protocol::wl_shm::Format::Xrgb8888,
+        }
+    }
+
+    #[test]
+    fn frozen_frames_are_handed_over_once_the_gate_opens() {
+        let (mut gate, signal) = OpenGate::new();
+        let take = |gate: &mut OpenGate, output| gate.take_frozen(output).map(|f| f.output);
+        assert_eq!(take(&mut gate, "DP-1"), None, "not before the gate opens");
+        signal.finish(Some(vec![frozen("DP-1"), frozen("HDMI-A-1")]));
+        gate.wait().unwrap();
+        assert_eq!(take(&mut gate, "HDMI-A-1").as_deref(), Some("HDMI-A-1"));
+        assert_eq!(take(&mut gate, "DP-1").as_deref(), Some("DP-1"));
+        assert_eq!(take(&mut gate, "DP-1"), None, "each frame is shown once");
+        assert_eq!(take(&mut gate, "eDP-1"), None);
     }
 
     #[test]

@@ -3,13 +3,16 @@
 //! Uses smithay-client-toolkit to create a fullscreen overlay surface on the
 //! `Overlay` layer.  A semi-transparent dark tint covers the screen; the
 //! selected rectangle is shown as a clear (transparent) area with a white
-//! border so the user can see the content underneath.
+//! border so the user can see the content underneath.  In the screenshot HUD
+//! that content is the frozen frame the capture copied, shown on a subsurface
+//! under the overlay, so what the user selects is what gets saved.
 //! Pointer click-drag selects the area; Escape or right-click cancels.
 //!
 //! The geometry and command helpers are shared with the X11 overlay in
 //! [`crate::x11`].
 
 use crate::appearance::{Appearance, ColorSet, FontKey};
+use crate::frame::FrozenFrame;
 use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
@@ -22,7 +25,7 @@ use anyhow::{Context, Result};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_compositor, delegate_keyboard, delegate_layer, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm,
+    delegate_registry, delegate_seat, delegate_shm, delegate_subcompositor,
     output::{OutputHandler, OutputState},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -44,12 +47,16 @@ use smithay_client_toolkit::{
         Shm, ShmHandler,
         slot::{Buffer, SlotPool},
     },
+    subcompositor::SubcompositorState,
 };
 use std::time::Instant;
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     globals::{GlobalList, registry_queue_init},
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    protocol::{
+        wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_shm_pool, wl_subsurface,
+        wl_surface,
+    },
 };
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape, WpCursorShapeDeviceV1,
@@ -57,6 +64,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
+};
+use wayland_protocols::wp::viewporter::client::{
+    wp_viewport::{self, WpViewport},
+    wp_viewporter::{self, WpViewporter},
 };
 
 /// Selection area: fully transparent so desktop shows through.
@@ -353,6 +364,7 @@ pub fn run_selection_overlay(appearance: Appearance) -> Result<OverlayResult> {
         active_surface: None,
         window_rects: Vec::new(),
         gate: OpenGate::open(Vec::new()),
+        frozen_globals: None,
         opening: false,
         hud_active: false,
         preferences: GraphicalPreferences::default(),
@@ -425,6 +437,7 @@ pub fn run_screenshot_hud(
     let shm = Shm::bind(&globals, &qh).context("wl_shm not available")?;
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
     let perf = PerfState::new(&globals, &qh, "hud", measure);
+    let frozen_globals = FrozenGlobals::bind(&globals, &compositor, &qh);
 
     let mut state = OverlayState {
         registry_state: RegistryState::new(&globals),
@@ -441,6 +454,7 @@ pub fn run_screenshot_hud(
         active_surface: None,
         window_rects: Vec::new(),
         gate,
+        frozen_globals,
         opening: true,
         hud_active: true,
         preferences: default_preferences,
@@ -686,6 +700,8 @@ struct OutputOverlay {
     highlighted_window: Option<(i32, i32, u32, u32)>,
     /// Name of the output this overlay is on (e.g. "eDP-1", "HDMI-A-1").
     output_name: Option<String>,
+    /// The frozen frame shown under this overlay, once the capture is done.
+    frozen: Option<FrozenLayer>,
 
     /// True when this surface changed and needs a redraw.
     dirty: bool,
@@ -726,6 +742,9 @@ struct OverlayState {
     window_rects: Vec<WindowRect>,
     /// Holds the first buffer commit until the freeze capture has returned.
     gate: OpenGate,
+    /// What shows the frozen frames under the HUD; `None` in the legacy
+    /// overlay, or when the compositor has no subsurfaces.
+    frozen_globals: Option<FrozenGlobals>,
     /// Until [`open`](Self::open) has run: first configures only record sizes.
     opening: bool,
 
@@ -822,6 +841,7 @@ impl OverlayState {
             output_origin,
             highlighted_window: None,
             output_name,
+            frozen: None,
             dirty: false,
             frame_pending: false,
             first_configure: true,
@@ -832,6 +852,9 @@ impl OverlayState {
 
     fn teardown(&self, conn: &Connection) {
         for ov in &self.overlays {
+            if let Some(frozen) = &ov.frozen {
+                frozen.destroy();
+            }
             teardown_layer_surface(conn, &ov.layer);
         }
     }
@@ -899,11 +922,13 @@ impl OverlayState {
         let appearance = &self.appearance;
         let hud_active = self.hud_active;
         let perf = self.perf.as_mut();
+        let frozen = self.frozen_globals.as_ref();
         if let Some(ov) = self.overlays.get_mut(idx) {
             ov.draw(
                 qh,
                 shm,
                 &mut self.gate,
+                frozen,
                 preferences,
                 appearance,
                 hud_active,
@@ -1190,6 +1215,7 @@ impl OutputOverlay {
         qh: &QueueHandle<OverlayState>,
         shm: &Shm,
         gate: &mut OpenGate,
+        frozen: Option<&FrozenGlobals>,
         preferences: GraphicalPreferences,
         appearance: &Appearance,
         hud_active: bool,
@@ -1208,6 +1234,22 @@ impl OutputOverlay {
         };
 
         let surface = self.layer.wl_surface();
+        // The frozen frame's subsurface goes under the first frame shown; its
+        // buffer follows once that frame is out (see `FrozenLayer::reveal`).
+        if let (Some(globals), Some(name)) = (frozen, &self.output_name)
+            && self.committed.is_none()
+            && self.frozen.is_none()
+            && let Some(frame) = gate.take_frozen(name)
+        {
+            self.frozen = FrozenLayer::show(
+                globals,
+                shm.wl_shm(),
+                surface,
+                frame,
+                (self.surface_w, self.surface_h),
+                qh,
+            );
+        }
         surface.set_buffer_scale(self.buffer_scale.max(1));
         // Damage only what changed since the last committed frame.  A frame
         // that looks the same is still committed (it may answer a frame
@@ -1418,6 +1460,153 @@ fn attach_after_capture(buffer: &Buffer, surface: &wl_surface::WlSurface, _: Cap
     buffer.attach_to(surface).expect("buffer attach");
 }
 
+/// The globals that show a frozen frame under the HUD.
+struct FrozenGlobals {
+    subcompositor: SubcompositorState,
+    /// Maps a frame's physical pixels onto the logical surface at any scale.
+    viewporter: Option<WpViewporter>,
+}
+
+impl FrozenGlobals {
+    fn bind(
+        globals: &GlobalList,
+        compositor: &CompositorState,
+        qh: &QueueHandle<OverlayState>,
+    ) -> Option<Self> {
+        let subcompositor =
+            SubcompositorState::bind(compositor.wl_compositor().clone(), globals, qh).ok()?;
+        Some(Self {
+            subcompositor,
+            viewporter: globals.bind(qh, 1..=1, ()).ok(),
+        })
+    }
+}
+
+/// How a frozen frame covers its overlay surface.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrozenFit {
+    /// Scaled by a viewport to this logical size.
+    Viewport(i32, i32),
+    /// Shown at this integer buffer scale.
+    Scale(i32),
+}
+
+/// How a `frame` of physical pixels covers a `surface` of logical size, or
+/// `None` when it cannot cover it exactly (a rotated output, or a fractional
+/// scale without a viewporter): that overlay then tints the live screen.
+fn frozen_fit(frame: (u32, u32), surface: (u32, u32), viewporter: bool) -> Option<FrozenFit> {
+    let (fw, fh) = (u64::from(frame.0), u64::from(frame.1));
+    let (sw, sh) = (u64::from(surface.0), u64::from(surface.1));
+    if fw == 0 || fh == 0 || sw == 0 || sh == 0 {
+        return None;
+    }
+    // Whole scales first: no resampling, and no viewport to set.
+    if fw % sw == 0 && fh % sh == 0 && fw / sw == fh / sh {
+        return i32::try_from(fw / sw).ok().map(FrozenFit::Scale);
+    }
+    // Same shape, to within rounding of the logical size.
+    let (a, b) = (fw * sh, fh * sw);
+    if viewporter && a.abs_diff(b) * 100 <= a.max(b) {
+        return Some(FrozenFit::Viewport(surface.0 as i32, surface.1 as i32));
+    }
+    None
+}
+
+/// The frozen frame of one output, shown on a subsurface under its overlay.
+/// The compositor reads the capture's own memory: nothing is copied.
+struct FrozenLayer {
+    /// Whether the frame is attached yet.
+    shown: bool,
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    viewport: Option<WpViewport>,
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+}
+
+/// User data of the frozen frame's pool and buffer.
+struct FrozenData;
+
+impl FrozenLayer {
+    /// Place a subsurface for `frame` under `parent`, taking effect with the
+    /// parent's next commit.  `None` when the frame does not fit the surface.
+    fn show(
+        globals: &FrozenGlobals,
+        shm: &wl_shm::WlShm,
+        parent: &wl_surface::WlSurface,
+        frame: FrozenFrame,
+        surface_size: (u32, u32),
+        qh: &QueueHandle<OverlayState>,
+    ) -> Option<Self> {
+        use std::os::fd::AsFd;
+
+        let fit = frozen_fit(
+            (frame.width, frame.height),
+            surface_size,
+            globals.viewporter.is_some(),
+        )?;
+        let len = i32::try_from(frame.byte_len()).ok()?;
+        let pool = shm.create_pool(frame.memory.as_fd(), len, qh, FrozenData);
+        let buffer = pool.create_buffer(
+            0,
+            frame.width as i32,
+            frame.height as i32,
+            frame.stride as i32,
+            frame.format,
+            qh,
+            FrozenData,
+        );
+        let (subsurface, surface) = globals.subcompositor.create_subsurface(parent.clone(), qh);
+        subsurface.place_below(parent);
+        let viewport = match fit {
+            FrozenFit::Viewport(width, height) => {
+                let viewporter = globals.viewporter.as_ref()?;
+                let viewport = viewporter.get_viewport(&surface, qh, ());
+                viewport.set_destination(width, height);
+                Some(viewport)
+            }
+            FrozenFit::Scale(scale) => {
+                surface.set_buffer_scale(scale);
+                None
+            }
+        };
+        subsurface.set_desync();
+        surface.commit();
+        Some(Self {
+            shown: false,
+            surface,
+            subsurface,
+            viewport,
+            buffer,
+            pool,
+        })
+    }
+
+    /// Show the frame, once the overlay's first frame is out.  Shown with that
+    /// frame instead, the compositor's import of the extra buffer cost the
+    /// first present a refresh about half the time; for that one refresh the
+    /// overlay tints the live screen, as it did before.  The subsurface is
+    /// desynchronized, so this needs no commit of the overlay.
+    fn reveal(&mut self) {
+        if !self.shown {
+            self.shown = true;
+            self.surface.attach(Some(&self.buffer), 0, 0);
+            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+            self.surface.commit();
+        }
+    }
+
+    fn destroy(&self) {
+        if let Some(viewport) = &self.viewport {
+            viewport.destroy();
+        }
+        self.subsurface.destroy();
+        self.surface.destroy();
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
 /// What one overlay frame shows, for the `CRABTURE_PERF` probe: only a frame
 /// whose key differs from the last committed one answers a pending input.
 /// Build it from the raw overlay state, then call [`FrameKey::visible`].
@@ -1613,6 +1802,9 @@ impl CompositorHandler for OverlayState {
     ) {
         if let Some(idx) = self.index_for_surface(surface) {
             self.overlays[idx].frame_pending = false;
+            if let Some(frozen) = &mut self.overlays[idx].frozen {
+                frozen.reveal();
+            }
             if let Some(sample) = self.overlays[idx].pending_sample.take() {
                 self.perf_presented(sample);
             }
@@ -2171,6 +2363,55 @@ impl Dispatch<WpPresentationFeedback, FrameSample> for OverlayState {
     }
 }
 
+impl Dispatch<wl_shm_pool::WlShmPool, FrozenData> for OverlayState {
+    fn event(
+        _: &mut Self,
+        _: &wl_shm_pool::WlShmPool,
+        _: wl_shm_pool::Event,
+        _: &FrozenData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, FrozenData> for OverlayState {
+    // The frozen frame stays attached until teardown: its release is moot.
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        _: wl_buffer::Event,
+        _: &FrozenData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewporter, ()> for OverlayState {
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: wp_viewporter::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpViewport, ()> for OverlayState {
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: wp_viewport::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl ShmHandler for OverlayState {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -2184,6 +2425,7 @@ impl ShmHandler for OverlayState {
 delegate_compositor!(OverlayState);
 delegate_output!(OverlayState);
 delegate_shm!(OverlayState);
+delegate_subcompositor!(OverlayState);
 delegate_seat!(OverlayState);
 delegate_keyboard!(OverlayState);
 delegate_pointer!(OverlayState);
@@ -2201,6 +2443,29 @@ impl ProvidesRegistryState for OverlayState {
 mod tests {
     use super::*;
     use crate::session::{OutputDestination, SaveLocationChoice};
+
+    #[test]
+    fn a_frozen_frame_covers_its_surface_exactly() {
+        // A viewport maps any scale, fractional included.
+        assert_eq!(
+            frozen_fit((2880, 1800), (1920, 1200), true),
+            Some(FrozenFit::Viewport(1920, 1200))
+        );
+        // Without one, only a whole scale fits.
+        assert_eq!(
+            frozen_fit((3840, 2160), (1920, 1080), false),
+            Some(FrozenFit::Scale(2))
+        );
+        assert_eq!(
+            frozen_fit((1920, 1080), (1920, 1080), false),
+            Some(FrozenFit::Scale(1))
+        );
+        assert_eq!(frozen_fit((2880, 1800), (1920, 1200), false), None);
+        // A rotated output's frame is sideways: the live screen it is.
+        assert_eq!(frozen_fit((1920, 1080), (1080, 1920), true), None);
+        assert_eq!(frozen_fit((0, 0), (1920, 1080), true), None);
+        assert_eq!(frozen_fit((1920, 1080), (0, 0), true), None);
+    }
 
     fn hud_key(mode: CaptureMode) -> FrameKey {
         FrameKey {

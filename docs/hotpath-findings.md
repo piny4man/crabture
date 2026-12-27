@@ -213,6 +213,24 @@ one: `--measure` after at least 2 s of idle.
    thread, or a single-pixel buffer scaled by `wp_viewporter` for the
    plain tint.
 
+## Frozen frame under the HUD (NUKE-318, 2026-12-27)
+
+The Wayland HUD now shows the frozen frame on a subsurface under the tint, from
+the screencopy's own memory (no copy). eDP-1 alone, 2880×1800 at scale 1.5,
+interleaved cold `--measure` opens, `first-content-present`, n = 20 per row:
+
+| | median / p95 |
+| --- | --- |
+| `main` | 47.2 / 49.3 ms |
+| frame attached with the first commit | 50.8 / 59.2 ms |
+| frame attached on the first frame callback | 47.8 / 49.9 ms |
+
+Attached with the first commit, the compositor's import of the extra 20 MB
+buffer often cost the first present a refresh (8.3 ms). The subsurface is
+therefore placed with the first commit but desynchronized, and its buffer is
+attached once that frame is out: for one refresh the HUD tints the live
+screen, as before.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

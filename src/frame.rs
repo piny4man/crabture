@@ -2,7 +2,8 @@
 //!
 //! Copying the screen and converting it to RGBA are separate steps so the
 //! open path can show the overlay between them: only the copy has to finish
-//! before anything may appear on screen.
+//! before anything may appear on screen.  The overlay shows the copy itself,
+//! as a [`FrozenFrame`], so the screen it draws over is the one captured.
 
 use anyhow::{Context, Result};
 use image::RgbaImage;
@@ -36,7 +37,29 @@ pub struct RawFrame {
     width: u32,
     height: u32,
     stride: u32,
+    format: wl_shm::Format,
     order: PixelOrder,
+}
+
+/// A copied frame to show on screen as the compositor wrote it: the same
+/// memory, shared rather than converted, ready to become a wl_shm buffer.
+#[derive(Debug)]
+pub struct FrozenFrame {
+    /// Name of the output it was copied from.
+    pub output: String,
+    pub memory: File,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Always opaque: whatever the copy left in the alpha byte is not shown.
+    pub format: wl_shm::Format,
+}
+
+impl FrozenFrame {
+    /// Bytes the buffer spans in `memory`.
+    pub fn byte_len(&self) -> usize {
+        self.stride as usize * self.height as usize
+    }
 }
 
 impl RawFrame {
@@ -60,7 +83,21 @@ impl RawFrame {
             width: format.size.width,
             height: format.size.height,
             stride: format.stride,
+            format: format.format,
             order: PixelOrder::of(format.format)?,
+        })
+    }
+
+    /// The frame as copied, for `output`, to show under the overlay.  `None`
+    /// when its memory cannot be shared.
+    pub fn frozen(&self, output: &str) -> Option<FrozenFrame> {
+        Some(FrozenFrame {
+            output: output.into(),
+            memory: self.memory.try_clone().ok()?,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: opaque(self.format),
         })
     }
 
@@ -87,6 +124,16 @@ impl RawFrame {
     }
 }
 
+/// `format` with its alpha ignored: a copy's alpha is not meant to show
+/// through, and some compositors leave it zero.
+fn opaque(format: wl_shm::Format) -> wl_shm::Format {
+    match format {
+        wl_shm::Format::Argb8888 => wl_shm::Format::Xrgb8888,
+        wl_shm::Format::Abgr8888 => wl_shm::Format::Xbgr8888,
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,13 +141,42 @@ mod tests {
     fn frame(bytes: &[u8], width: u32, height: u32, stride: u32, order: PixelOrder) -> RawFrame {
         let memory = File::from(memfd_create("crabture-test", MemfdFlags::CLOEXEC).unwrap());
         memory.write_all_at(bytes, 0).unwrap();
+        let format = match order {
+            PixelOrder::Rgba => wl_shm::Format::Abgr8888,
+            PixelOrder::Bgra => wl_shm::Format::Argb8888,
+        };
         RawFrame {
             memory,
             width,
             height,
             stride,
+            format,
             order,
         }
+    }
+
+    #[test]
+    fn the_frozen_frame_is_the_copy_shown_opaque() {
+        let bytes = [
+            3, 2, 1, 0, 6, 5, 4, 0, 9, 9, 9, 9, 7, 7, 7, 0, 8, 8, 8, 0, 9, 9, 9, 9,
+        ];
+        let raw = frame(&bytes, 2, 2, 12, PixelOrder::Bgra);
+        let frozen = raw.frozen("DP-1").expect("a frozen frame");
+        assert_eq!(frozen.output, "DP-1");
+        assert_eq!((frozen.width, frozen.height, frozen.stride), (2, 2, 12));
+        assert_eq!(frozen.byte_len(), bytes.len());
+        // A zero alpha byte must not make the frozen screen see-through.
+        assert_eq!(frozen.format, wl_shm::Format::Xrgb8888);
+        // The very bytes the compositor wrote, not a converted copy.
+        let mut shown = vec![0; bytes.len()];
+        frozen.memory.read_exact_at(&mut shown, 0).unwrap();
+        assert_eq!(shown, bytes);
+
+        let rgba = frame(&bytes, 2, 2, 12, PixelOrder::Rgba);
+        assert_eq!(
+            rgba.frozen("DP-1").unwrap().format,
+            wl_shm::Format::Xbgr8888
+        );
     }
 
     #[test]

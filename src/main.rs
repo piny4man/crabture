@@ -27,7 +27,7 @@ mod scene;
 mod session;
 mod x11;
 
-use frame::RawFrame;
+use frame::{FrozenFrame, RawFrame};
 use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
 use open::OpenGate;
 use session::{
@@ -391,9 +391,9 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
         // a failed capture.
         capture = Some(thread::spawn(move || {
             let mut signal = Some(signal);
-            capture_all_outputs(|| {
+            capture_all_outputs(|frozen| {
                 if let Some(signal) = signal.take() {
-                    signal.finish(true);
+                    signal.finish(Some(frozen));
                 }
             })
         }));
@@ -686,13 +686,13 @@ fn capture_fullscreen() -> Result<image::RgbaImage> {
 /// appears on screen cannot end up in the snapshots.  It does not run when the
 /// capture fails.
 #[hotpath::measure]
-fn capture_all_outputs(mut copied: impl FnMut()) -> Result<Vec<OutputSnapshot>> {
+fn capture_all_outputs(mut copied: impl FnMut(Vec<FrozenFrame>)) -> Result<Vec<OutputSnapshot>> {
     // Try wlroots screencopy first — accurate physical resolution per output.
     if let Ok(conn) = WayshotConnection::new() {
         let frames = copy_all(
             conn.get_all_outputs(),
             |output| copy_output(&conn, output),
-            &mut copied,
+            |copies| copied(frozen_frames(copies)),
         );
         if !frames.is_empty() {
             return map_concurrently(&frames, CopiedOutput::to_snapshot)
@@ -723,8 +723,20 @@ fn capture_all_outputs(mut copied: impl FnMut()) -> Result<Vec<OutputSnapshot>> 
     if shots.is_empty() {
         bail!("no monitors found");
     }
-    copied();
+    copied(Vec::new());
     Ok(shots)
+}
+
+/// The copies the overlay can show as they are.  An output libwayshot had to
+/// convert has none; its overlay tints the live screen instead.
+fn frozen_frames(copies: &[CopiedOutput]) -> Vec<FrozenFrame> {
+    copies
+        .iter()
+        .filter_map(|copy| match &copy.pixels {
+            CopiedPixels::Raw(frame) => frame.frozen(&copy.logical.name),
+            CopiedPixels::Converted(_) => None,
+        })
+        .collect()
 }
 
 /// Screencopy one output, or `None` when the compositor refuses it.  Returns
@@ -751,19 +763,19 @@ fn copy_output(conn: &WayshotConnection, output: &OutputInfo) -> Option<CopiedOu
     Some(CopiedOutput { logical, pixels })
 }
 
-/// Copy every item at once and call `copied` when the last copy is done, or not
-/// at all when none succeeded.
+/// Copy every item at once and call `copied` with the copies when the last
+/// one is done, or not at all when none succeeded.
 fn copy_all<T: Sync, C: Send>(
     items: &[T],
     copy: impl Fn(&T) -> Option<C> + Sync,
-    copied: impl FnOnce(),
+    copied: impl FnOnce(&[C]),
 ) -> Vec<C> {
     let copies: Vec<_> = map_concurrently(items, copy)
         .into_iter()
         .flatten()
         .collect();
     if !copies.is_empty() {
-        copied();
+        copied(&copies);
     }
     copies
 }
@@ -794,7 +806,7 @@ fn select_area() -> Result<image::RgbaImage> {
 
     // 1. Capture every monitor at physical resolution before showing the
     //    overlay (so the overlay itself is not in any screenshot).
-    let all_screenshots = capture_all_outputs(|| {})?;
+    let all_screenshots = capture_all_outputs(|_| {})?;
 
     // 2. Run the Wayland layer-shell overlay for area selection.
     //    Returns (selection, surface_logical_size, output_name).
@@ -1811,16 +1823,16 @@ mod tests {
                 done.fetch_add(1, Ordering::SeqCst);
                 (ms != 0).then_some(ms)
             },
-            || seen = Some(done.load(Ordering::SeqCst)),
+            |copies| seen = Some((done.load(Ordering::SeqCst), copies.to_vec())),
         );
         assert_eq!(copies, [30, 10], "a refused output is skipped");
-        assert_eq!(seen, Some(3));
+        assert_eq!(seen, Some((3, vec![30, 10])), "the copies are handed over");
     }
 
     #[test]
     fn copy_all_stays_silent_when_every_copy_fails() {
         let mut called = false;
-        let copies = copy_all(&[1, 2], |_| None::<u8>, || called = true);
+        let copies = copy_all(&[1, 2], |_| None::<u8>, |_| called = true);
         assert!(copies.is_empty());
         assert!(!called, "the overlay must stay hidden for the fallback");
     }
