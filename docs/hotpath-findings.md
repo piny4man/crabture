@@ -162,6 +162,57 @@ remain the floor. These are projections from the spans above, not
 measurements. Each fix PR should re-run the cold/warm `--measure` batches
 and the feedback sessions.
 
+## Two outputs (2026-12-27)
+
+Re-measured on 0.4.1 in the performance profile on AC, with an external
+2560×1440 143.9 Hz monitor next to eDP-1. The numbers above are for eDP-1 alone,
+so the two sets are not directly comparable.
+
+Crabture does not stay in the background, so the open that matters is the cold
+one: `--measure` after at least 2 s of idle.
+
+1. **Capturing outputs concurrently does not shorten a cold open.** Screencopying
+   every output at once instead of one after another took a warm open from
+   77.7 / 86.2 to 69.2 / 77.9 ms (median / p95, n = 30 per side), but a cold one
+   only from 76.2 / 84.4 to 75.9 / 84.5 ms (n = 21).
+
+2. **HUD setup queued behind the capture.** Hyprland answers no other request
+   while it does a cold screencopy. In `WAYLAND_DEBUG` timelines (8 cold opens per
+   side) a shorter capture only moved the overlay's configure from 19 to 34 ms,
+   and the first commit stayed at 52–55 ms. Three things then held it back:
+   painting started late, each output was painted and committed before the next
+   one, and the gate also waited for the conversion to RGBA.
+
+   *Fix:* the HUD creates its surfaces and learns their sizes first, then starts
+   the concurrent capture and paints every output while the compositor is busy.
+   The gate opens once every frame is copied (`src/frame.rs`); the conversion
+   runs behind the visible overlay. Interleaved cold opens,
+   `first-content-present`:
+
+   | | n | median / p95 |
+   | --- | --- | --- |
+   | `main` | 29 | 76.9 / 91.0 ms |
+   | branch | 30 | 65.5 / 72.1 ms |
+
+   (One `main` open printed no sample.) **Still above the 50 ms target.** In the
+   one timeline read in detail, the commits followed the last copy within ~3 ms,
+   at ~45 ms, and the frame was presented ~22 ms later, so most of what is left
+   is the compositor's copy and presentation. Single-output opens and the
+   balanced profile were not measured.
+
+   *Leak check:* a temporary build compared each frozen snapshot with a
+   screenshot taken before the HUD existed. Over 10 cold opens eDP-1 differed in
+   at most 0.64 % of its pixels and the external monitor in none; a leaked
+   overlay would dim the whole screen.
+
+3. **The first paint is mostly page faults.** `scene::paint` totals ~27 ms per
+   open, 18 ms of it the first fill of eDP-1 (measured before the fix above, which
+   overlaps it with the capture). In a standalone test, filling a
+   fresh 2880×1800 shared buffer took 9.8 ms and 5063 page faults; refilling it
+   took 1.0 ms. Not fixed: candidates are pre-faulting the buffers on another
+   thread, or a single-pixel buffer scaled by `wp_viewporter` for the
+   plain tint.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

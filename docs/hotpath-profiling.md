@@ -68,10 +68,11 @@ Present time comes from `wp_presentation` feedback (stamped when the
 clock); without that global the frame-done callback stands in. A frame the
 compositor discards for a newer commit drops its input sample, and during the
 open a fresh frame is requested so `--measure` cannot stall. The capture
-freeze is part of the open span: it runs on a background thread alongside
-the appearance and Wayland setup, and `OpenGate::wait` holds the first
-overlay commit until `capture_all_outputs` returns. That wait happens inside
-the first `OutputOverlay::draw`, so its total includes it.
+freeze is part of the open span: it starts on a background thread once the
+overlay surfaces have their sizes, and `OpenGate::wait` holds the first overlay
+commit until every output is copied. That wait happens inside the first
+`OutputOverlay::draw`, so its total includes it. The conversion to RGBA runs
+after the gate opens, so `capture_all_outputs` ends later than the wait.
 
 An input is answered only by a frame whose visible content differs from the
 last committed one, judged by a per-output frame key (surface size and scale,
@@ -133,15 +134,18 @@ at least 30 samples.
 
 ## What is instrumented
 
-- Open: `capture_all_outputs` (screencopy freeze), `capture_fullscreen`,
+- Open: `capture_all_outputs` (screencopy freeze), `copy_output` and
+  `CopiedOutput::to_snapshot` (one call each per output, overlapping),
+  `capture_fullscreen`,
   `enumerate_window_rects`, `load_graphical_preferences`,
   `load_runtime_appearance` → `appearance::{load_from_default_path,
   load_from_path, load_optional_theme, load_font, font_from_path,
   fc_match_family, bundled_font}`, `run_screenshot_hud` /
   `run_selection_overlay` with `hud::connect`, `hud::roundtrip`
-  (`select::*` for `--select`), `OverlayState::create_overlays`, and the
+  (`select::*` for `--select`), `hud::configure`,
+  `OverlayState::{create_overlays, open}`, and the
   `SlotPool::new (surface|configure|draw)` allocations.
-- Draw: `OutputOverlay::{draw, hud_scene}`, `scene::{damage, paint}`,
+- Draw: `OutputOverlay::{draw, paint, hud_scene}`, `scene::{damage, paint}`,
   `render::{toolbar_layout, render_toolbar,
   render_button, draw_text, rasterize_icon, blit_argb}`.
 - Selection: `move_selection_rect`, `resize_selection_rect`, and the capture
