@@ -391,7 +391,7 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
         // a failed capture.
         capture = Some(thread::spawn(move || {
             let mut signal = Some(signal);
-            capture_all_outputs(|frozen| {
+            capture_all_outputs(preferences.cursor, |frozen| {
                 if let Some(signal) = signal.take() {
                     signal.finish(Some(frozen));
                 }
@@ -407,7 +407,8 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
     let snapshots = capture
         .join()
         .map_err(|_| anyhow!("screen capture panicked"))??;
-    let command = hud.context("graphical UI failed")?;
+    let (command, shown) = hud.context("graphical UI failed")?;
+    remember_cursor(preferences, shown);
 
     finish_graphical_session(&mut session, command, &snapshots, |selection| {
         selected_window_image(&snapshots, selection)
@@ -418,23 +419,34 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
 /// the capture comes first instead of running alongside the setup.
 fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
     let x11 = X11::connect()?;
-    let snapshots = x11.capture_outputs()?;
+    let preferences = load_graphical_preferences().unwrap_or_default();
+    let snapshots = x11.capture_outputs(preferences.cursor)?;
     let window_rects = x11.window_rects();
-    let mut session =
-        CaptureSession::with_preferences(load_graphical_preferences().unwrap_or_default());
-    let outcome = x11.run_overlay(
+    let mut session = CaptureSession::with_preferences(preferences);
+    let (outcome, shown) = x11.run_overlay(
         Purpose::Hud(session.preferences()),
         load_runtime_appearance(),
         &snapshots,
         window_rects.clone(),
         measure,
     )?;
+    if let Some(shown) = shown {
+        remember_cursor(preferences, shown);
+    }
     let Outcome::Command(command) = outcome else {
         return Ok(());
     };
     finish_graphical_session(&mut session, command, &snapshots, |selection| {
         x11_window_image(&snapshots, &window_rects, selection)
     })
+}
+
+/// Store a cursor choice the toolbar made, whatever it did next.  A capture
+/// stores every preference again afterwards.
+fn remember_cursor(loaded: GraphicalPreferences, shown: GraphicalPreferences) {
+    if let Some(preferences) = cursor_change(loaded, shown) {
+        save_graphical_preferences(&preferences).ok();
+    }
 }
 
 /// Carry out the HUD's final command on the frozen screen.
@@ -532,7 +544,7 @@ fn save_graphical_preferences(preferences: &GraphicalPreferences) -> Result<()> 
 
 fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String {
     format!(
-        "output={}\nformat={}\nlocation={}\nmode={}\n",
+        "output={}\nformat={}\nlocation={}\nmode={}\ncursor={}\n",
         preferences.output.as_str(),
         preferences.format.as_str(),
         preferences.location.as_str(),
@@ -540,7 +552,8 @@ fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String
             session::CaptureMode::Area => "area",
             session::CaptureMode::Window => "window",
             session::CaptureMode::FullScreen => "full_screen",
-        }
+        },
+        preferences.cursor,
     )
 }
 
@@ -561,11 +574,25 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
                     _ => return None,
                 }
             }
+            "cursor" => preferences.cursor = value.trim().parse().ok()?,
             _ => return None,
         }
     }
 
     Some(preferences)
+}
+
+/// The preferences to store when the toolbar closed without a capture: the
+/// cursor choice only shows in the next capture, so it is kept even then.
+/// `None` when it did not change.
+fn cursor_change(
+    loaded: GraphicalPreferences,
+    shown: GraphicalPreferences,
+) -> Option<GraphicalPreferences> {
+    (shown.cursor != loaded.cursor).then_some(GraphicalPreferences {
+        cursor: shown.cursor,
+        ..loaded
+    })
 }
 
 fn run_interactive(shot_dir: &Path, format: &str) -> Result<()> {
@@ -679,14 +706,18 @@ fn capture_fullscreen() -> Result<image::RgbaImage> {
 /// physical resolution.  `copied` runs as soon as the screen contents are
 /// safely copied, before the slower conversion to RGBA: from then on, whatever
 /// appears on screen cannot end up in the snapshots.  It does not run when the
-/// capture fails.
+/// capture fails.  With `cursor` the compositor draws the pointer into the
+/// copies; the xcap fallback cannot.
 #[hotpath::measure]
-fn capture_all_outputs(mut copied: impl FnMut(Vec<FrozenFrame>)) -> Result<Vec<OutputSnapshot>> {
+fn capture_all_outputs(
+    cursor: bool,
+    mut copied: impl FnMut(Vec<FrozenFrame>),
+) -> Result<Vec<OutputSnapshot>> {
     // Try wlroots screencopy first — accurate physical resolution per output.
     if let Ok(conn) = WayshotConnection::new() {
         let frames = copy_all(
             conn.get_all_outputs(),
-            |output| copy_output(&conn, output),
+            |output| copy_output(&conn, output, cursor),
             |copies| copied(frozen_frames(copies)),
         );
         if !frames.is_empty() {
@@ -737,7 +768,11 @@ fn frozen_frames(copies: &[CopiedOutput]) -> Vec<FrozenFrame> {
 /// Screencopy one output, or `None` when the compositor refuses it.  Returns
 /// once the compositor has written the frame.
 #[hotpath::measure]
-fn copy_output(conn: &WayshotConnection, output: &OutputInfo) -> Option<CopiedOutput> {
+fn copy_output(
+    conn: &WayshotConnection,
+    output: &OutputInfo,
+    cursor: bool,
+) -> Option<CopiedOutput> {
     let region = output.logical_region.inner;
     let logical = LogicalOutput {
         name: output.name.clone(),
@@ -746,11 +781,11 @@ fn copy_output(conn: &WayshotConnection, output: &OutputInfo) -> Option<CopiedOu
         width: region.size.width,
         height: region.size.height,
     };
-    let pixels = match RawFrame::copy(conn, output) {
+    let pixels = match RawFrame::copy(conn, output, cursor) {
         Some(frame) => CopiedPixels::Raw(frame),
         // libwayshot knows more formats, but converts before it returns.
         None => CopiedPixels::Converted(
-            conn.screenshot_single_output(output, false)
+            conn.screenshot_single_output(output, cursor)
                 .ok()?
                 .into_rgba8(),
         ),
@@ -808,11 +843,12 @@ fn select_area() -> Result<image::RgbaImage> {
         return select_x11_area();
     }
     let appearance = load_runtime_appearance();
+    let cursor = load_graphical_preferences().unwrap_or_default().cursor;
     select_frozen(
         |gate, start| overlay::run_selection_overlay(appearance, gate, start),
-        |signal| {
+        move |signal| {
             let mut signal = Some(signal);
-            capture_all_outputs(|frozen| {
+            capture_all_outputs(cursor, |frozen| {
                 if let Some(signal) = signal.take() {
                     signal.finish(Some(frozen));
                 }
@@ -852,8 +888,8 @@ fn select_frozen(
 
 fn select_x11_area() -> Result<image::RgbaImage> {
     let x11 = X11::connect()?;
-    let snapshots = x11.capture_outputs()?;
-    let outcome = x11.run_overlay(
+    let snapshots = x11.capture_outputs(load_graphical_preferences().unwrap_or_default().cursor)?;
+    let (outcome, _) = x11.run_overlay(
         Purpose::Select,
         load_runtime_appearance(),
         &snapshots,
@@ -2513,6 +2549,7 @@ mod tests {
                     format,
                     location: SaveLocationChoice::Screenshots,
                     mode: crate::session::CaptureMode::Area,
+                    cursor: false,
                 };
 
                 assert_eq!(graphical_save_plan(preferences), (how, format.as_str()));
@@ -2527,12 +2564,63 @@ mod tests {
             format: GraphicalFormat::Jpg,
             location: SaveLocationChoice::CurrentDirectory,
             mode: crate::session::CaptureMode::Window,
+            cursor: true,
         };
 
         assert_eq!(
             parse_graphical_preferences(&serialize_graphical_preferences(&preferences)),
             Some(preferences)
         );
+    }
+
+    #[test]
+    fn the_cursor_preference_is_stored_and_defaults_to_hidden() {
+        let shown = GraphicalPreferences {
+            cursor: true,
+            ..GraphicalPreferences::default()
+        };
+        assert!(serialize_graphical_preferences(&shown).contains("cursor=true\n"));
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\ncursor=false\n"
+            ),
+            Some(GraphicalPreferences::default())
+        );
+        // Files written before the option keep working, with the cursor hidden.
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\n"
+            ),
+            Some(GraphicalPreferences::default())
+        );
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\ncursor=maybe\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cursor_toggle_is_kept_even_when_the_hud_is_cancelled() {
+        let loaded = GraphicalPreferences {
+            format: GraphicalFormat::Jpg,
+            ..GraphicalPreferences::default()
+        };
+        // Only the cursor choice outlives a cancel, not the other toggles.
+        let shown = GraphicalPreferences {
+            cursor: true,
+            output: OutputDestination::Save,
+            ..loaded
+        };
+        assert_eq!(
+            cursor_change(loaded, shown),
+            Some(GraphicalPreferences {
+                cursor: true,
+                ..loaded
+            })
+        );
+        assert_eq!(cursor_change(loaded, loaded), None);
     }
 
     #[test]

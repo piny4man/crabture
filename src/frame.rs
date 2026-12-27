@@ -62,10 +62,17 @@ impl FrozenFrame {
     }
 }
 
+/// wlr-screencopy's `overlay_cursor` argument: non-zero asks the compositor
+/// to draw the pointer into the copy.
+fn overlay_cursor(cursor: bool) -> i32 {
+    i32::from(cursor)
+}
+
 impl RawFrame {
-    /// Copy `output`, returning once the compositor has written the frame.
-    /// `None` when the copy fails or its format is not handled here.
-    pub fn copy(conn: &WayshotConnection, output: &OutputInfo) -> Option<Self> {
+    /// Copy `output`, returning once the compositor has written the frame,
+    /// with the pointer drawn in when `cursor` is set.  `None` when the copy
+    /// fails or its format is not handled here.
+    pub fn copy(conn: &WayshotConnection, output: &OutputInfo, cursor: bool) -> Option<Self> {
         let memory = File::from(memfd_create("crabture-frame", MemfdFlags::CLOEXEC).ok()?);
         // The frame's size is only announced inside the call below, so leave
         // room for padded rows.  Untouched pages take no memory.
@@ -73,7 +80,7 @@ impl RawFrame {
         let capacity = (u64::from(size.width) + 64) * (u64::from(size.height) + 64) * 4;
         memory.set_len(capacity).ok()?;
         let (format, _buffer) = conn
-            .capture_output_frame_shm_fd(0, &output.wl_output, &memory, None)
+            .capture_output_frame_shm_fd(overlay_cursor(cursor), &output.wl_output, &memory, None)
             .ok()?;
         if format.byte_size() > capacity || format.stride < format.size.width * 4 {
             return None;
@@ -153,6 +160,13 @@ mod tests {
             format,
             order,
         }
+    }
+
+    #[test]
+    fn the_screencopy_request_carries_the_cursor_choice() {
+        // wlr-screencopy's `overlay_cursor` argument.
+        assert_eq!(overlay_cursor(false), 0);
+        assert_eq!(overlay_cursor(true), 1);
     }
 
     #[test]

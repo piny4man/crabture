@@ -322,6 +322,7 @@ pub(crate) fn shortcut_session_command(
         Keysym::o | Keysym::O => Some(SessionCommand::SetOutput(preferences.output.next())),
         Keysym::l | Keysym::L => Some(SessionCommand::SetLocation(preferences.location.next())),
         Keysym::p | Keysym::P => Some(SessionCommand::SetFormat(preferences.format.next())),
+        Keysym::c | Keysym::C => Some(SessionCommand::SetCursor(!preferences.cursor)),
         _ => None,
     }
 }
@@ -377,6 +378,7 @@ pub fn run_selection_overlay(
         opening: true,
         hud_active: false,
         preferences: GraphicalPreferences::default(),
+        frame_cursor: false,
         appearance,
         hud_result: None,
         selection_result: None,
@@ -426,7 +428,8 @@ pub fn run_selection_overlay(
     Ok(result)
 }
 
-/// Run the screenshot HUD and return the session command it ended with.  With
+/// Run the screenshot HUD and return the session command it ended with, and
+/// its preferences as they stood then.  With
 /// `measure`, the HUD cancels itself once its first frame with content has
 /// been presented (the `--measure` open benchmark).
 ///
@@ -440,7 +443,7 @@ pub fn run_screenshot_hud(
     appearance: Appearance,
     measure: bool,
     start_capture: impl FnOnce(),
-) -> Result<SessionCommand> {
+) -> Result<(SessionCommand, GraphicalPreferences)> {
     let (conn, globals, mut event_queue) = hotpath::measure_block!("hud::connect", {
         let conn = Connection::connect_to_env().context("failed to connect to Wayland")?;
         let (globals, event_queue) =
@@ -475,6 +478,7 @@ pub fn run_screenshot_hud(
         opening: true,
         hud_active: true,
         preferences: default_preferences,
+        frame_cursor: default_preferences.cursor,
         appearance,
         hud_result: None,
         selection_result: None,
@@ -516,7 +520,7 @@ pub fn run_screenshot_hud(
     };
     state.teardown(&conn);
     event_queue.roundtrip(&mut state).ok();
-    Ok(result)
+    Ok((result, state.preferences))
 }
 
 fn teardown_layer_surface(conn: &Connection, layer: &LayerSurface) {
@@ -697,6 +701,8 @@ struct OutputOverlay {
     window_target: Option<(u32, u32)>,
     /// Index of the toolbar button under the pointer, for hover styling.
     hovered_button: Option<usize>,
+    /// Whether the frozen screen under this surface has the pointer drawn in.
+    frame_cursor: bool,
     /// Cached rendered toolbar pixmap, rebuilt only when its inputs change
     /// (prefs / scale / hover / surface size).  Window-target and area-drag
     /// motion redraw the canvas every frame but must not re-rasterize the
@@ -767,6 +773,9 @@ struct OverlayState {
 
     hud_active: bool,
     preferences: GraphicalPreferences,
+    /// Whether the frozen screen has the pointer drawn in: the cursor
+    /// preference the HUD opened with, as the capture ran with it.
+    frame_cursor: bool,
     appearance: Appearance,
     /// Result of the HUD session (capture command or cancel).
     hud_result: Option<SessionCommand>,
@@ -851,6 +860,7 @@ impl OverlayState {
             area_drag: None,
             window_target: None,
             hovered_button: None,
+            frame_cursor: self.frame_cursor,
             toolbar_cache: None,
             toolbar_generation: 0,
             buffers: Vec::new(),
@@ -1043,6 +1053,10 @@ impl OverlayState {
                 self.preferences.location = location;
                 self.redraw_all(qh);
             }
+            SessionCommand::SetCursor(cursor) => {
+                self.preferences.cursor = cursor;
+                self.redraw_all(qh);
+            }
             SessionCommand::Capture => {
                 self.hud_result = Some(self.capture_or_error_command());
                 self.exit = true;
@@ -1090,6 +1104,7 @@ impl OutputOverlay {
             self.surface_w as usize,
             self.surface_h as usize,
             preferences,
+            self.frame_cursor,
             appearance,
         );
         let hovered = render::button_at(&layout, lx, ly);
@@ -1435,7 +1450,7 @@ impl OutputOverlay {
                 && c.lh == lh
         });
         if !cache_hit {
-            let layout = render::toolbar_layout(lw, lh, preferences, appearance);
+            let layout = render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance);
             self.toolbar_generation += 1;
             let generation = self.toolbar_generation;
             self.toolbar_cache = render::render_toolbar(
@@ -2163,6 +2178,7 @@ impl PointerHandler for OverlayState {
                                 self.overlays[idx].surface_w as usize,
                                 self.overlays[idx].surface_h as usize,
                                 self.preferences,
+                                self.overlays[idx].frame_cursor,
                                 &self.appearance,
                             );
                             if let Some(button_idx) = render::button_at(&layout, lx, ly) {
@@ -2665,6 +2681,7 @@ mod tests {
             format: crate::session::GraphicalFormat::Jpg,
             location: SaveLocationChoice::CurrentDirectory,
             mode: CaptureMode::Area,
+            cursor: true,
         };
         let expected_preferences = GraphicalPreferences {
             mode: CaptureMode::FullScreen,
@@ -2707,8 +2724,13 @@ mod tests {
             format: crate::session::GraphicalFormat::Jpg,
             location: SaveLocationChoice::CurrentDirectory,
             mode: CaptureMode::Area,
+            cursor: false,
         };
 
+        assert_eq!(
+            shortcut_session_command(Keysym::c, None, preferences),
+            Some(SessionCommand::SetCursor(true))
+        );
         assert_eq!(
             shortcut_session_command(Keysym::a, Some("eDP-1".to_string()), preferences),
             Some(SessionCommand::SetMode(CaptureMode::Area))
@@ -3128,7 +3150,7 @@ mod hotpath_profile {
         let (pw, ph) = (lw * scale, lh * scale);
         let mut pixels = vec![0u32; pw * ph];
         let prefs = GraphicalPreferences::default();
-        let layout = render::toolbar_layout(lw, lh, prefs, &appearance);
+        let layout = render::toolbar_layout(lw, lh, prefs, false, &appearance);
         let toolbar = render::render_toolbar(&layout, prefs, &appearance, scale, Some(0));
         let before = Scene {
             width: pw,

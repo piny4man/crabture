@@ -254,6 +254,28 @@ On the branch it is off the open path: the overlay waits 2 ms in
 needs `ydotoold`. The drag repaints only the overlay surface; the frozen
 subsurface is desynchronized and never committed again.
 
+## Cursor in the frozen frame (NUKE-320, 2026-12-27)
+
+`cursor=true` asks the compositor to draw the pointer into the screencopy
+(`overlay_cursor = 1`); there is no second capture and no client-side
+compositing on Wayland. The hotpath build opened the HUD with `--measure`,
+and each open was cancelled with `wtype -k Escape` after
+`first-content-present`. Runs alternated `cursor=false` and `cursor=true` in
+the preferences file. eDP-1 alone, 2880×1800 at scale 1.5, n = 40 per row,
+`crabture::capture_all_outputs` time per open:
+
+| | median / p95 |
+| --- | --- |
+| `cursor=false` | 46.0 / 50.3 ms |
+| `cursor=true` | 44.3 / 48.0 ms |
+
+Turning the cursor on did not add time. The p95 difference (−2.3 ms) is in
+the noise of Hyprland's screencopy, whose run-to-run spread is about 17 ms.
+The budget was a p95 change of at most 1 ms. Strictly, the measured gap is
+larger than that, but it goes the other way, so the option costs nothing
+measurable. The X11 path (XFixes cursor image blended into each monitor's
+image) was not measured on this machine.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is
