@@ -120,6 +120,9 @@ pub struct GraphicalPreferences {
     /// Whether the compositor draws the pointer into the capture.  The screen
     /// is frozen before the toolbar shows, so a change applies to the next one.
     pub cursor: bool,
+    /// Whether crosshair guides cross every output through the pointer
+    /// while selecting an area (`g`).
+    pub guides: bool,
 }
 
 impl Default for GraphicalPreferences {
@@ -130,6 +133,7 @@ impl Default for GraphicalPreferences {
             location: SaveLocationChoice::Screenshots,
             mode: CaptureMode::Area,
             cursor: false,
+            guides: false,
         }
     }
 }
@@ -148,6 +152,7 @@ pub enum SessionCommand {
     SetFormat(GraphicalFormat),
     SetLocation(SaveLocationChoice),
     SetCursor(bool),
+    SetGuides(bool),
     CaptureArea(AreaSelection, GraphicalPreferences),
     CaptureWindow(WindowSelection, GraphicalPreferences),
     CaptureFullScreen(FullScreenSelection, GraphicalPreferences),
@@ -216,6 +221,10 @@ impl CaptureSession {
             }
             SessionCommand::SetCursor(cursor) => {
                 self.preferences.cursor = cursor;
+                SessionOutcome::Continue
+            }
+            SessionCommand::SetGuides(guides) => {
+                self.preferences.guides = guides;
                 SessionOutcome::Continue
             }
             SessionCommand::CaptureArea(selection, preferences)
@@ -442,6 +451,18 @@ mod tests {
             SessionOutcome::Continue
         );
         assert!(session.preferences().cursor);
+    }
+
+    #[test]
+    fn the_guides_are_off_until_they_are_turned_on() {
+        let mut session = CaptureSession::default();
+        assert!(!session.preferences().guides);
+
+        assert_eq!(
+            session.handle(SessionCommand::SetGuides(true)),
+            SessionOutcome::Continue
+        );
+        assert!(session.preferences().guides);
     }
 
     #[test]

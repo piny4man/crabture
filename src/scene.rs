@@ -11,7 +11,7 @@ use crate::render;
 use tiny_skia::Pixmap;
 
 /// Half-open physical pixel rectangle `x0..x1 × y0..y1`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Rect {
     pub x0: usize,
     pub y0: usize,
@@ -138,6 +138,56 @@ impl Crosshair {
     }
 }
 
+/// The crosshair guides: a horizontal line across the whole output at `y`
+/// and a vertical one at `x`, through the pointer.  An axis is `None` when the
+/// pointer is past this output's edge on it, so the guides of a pointer on
+/// another monitor still cross this one where they line up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Guides {
+    pub x: Option<usize>,
+    pub y: Option<usize>,
+    pub thickness: usize,
+    pub color: u32,
+}
+
+impl Guides {
+    /// The guides through a pointer at `local`, relative to an output of
+    /// `size` in the same units, drawn at `scale` physical pixels per unit.
+    /// `None` when the pointer is past the output on both axes.
+    pub fn through(
+        local: (f64, f64),
+        size: (f64, f64),
+        scale: f64,
+        thickness: usize,
+        color: u32,
+    ) -> Option<Guides> {
+        let axis = |at: f64, span: f64| {
+            (0.0..span)
+                .contains(&at)
+                .then(|| (at * scale).floor() as usize)
+        };
+        let (x, y) = (axis(local.0, size.0), axis(local.1, size.1));
+        (x.is_some() || y.is_some()).then_some(Guides {
+            x,
+            y,
+            thickness,
+            color,
+        })
+    }
+
+    /// The horizontal and the vertical line, either possibly empty.
+    fn lines(&self, width: usize, height: usize) -> [Rect; 2] {
+        let t = self.thickness.max(1);
+        let horizontal = self.y.filter(|&y| y < height).map_or(Rect::default(), |y| {
+            Rect::new(0, y, width, (y + t).min(height))
+        });
+        let vertical = self.x.filter(|&x| x < width).map_or(Rect::default(), |x| {
+            Rect::new(x, 0, (x + t).min(width), height)
+        });
+        [horizontal, vertical]
+    }
+}
+
 /// The toolbar pixmap composited at `(ox, oy)`.  `generation` changes
 /// whenever the pixmap is re-rendered, so two sprites compare equal only when
 /// they draw the same pixels.
@@ -171,6 +221,8 @@ pub struct Scene {
     pub selection: Option<Outline>,
     pub highlight: Option<Outline>,
     pub target: Option<Crosshair>,
+    /// The crosshair guides (`g`), under the toolbar and the loupe.
+    pub guides: Option<Guides>,
     pub toolbar: Option<Sprite>,
     /// The magnifier loupe, drawn over everything else.
     pub loupe: Option<Sprite>,
@@ -207,6 +259,7 @@ pub fn damage(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
         rects.extend(old.target.map(|t| t.bounds(w, h)));
         rects.extend(new.target.map(|t| t.bounds(w, h)));
     }
+    guide_damage(old.guides, new.guides, w, h, &mut rects);
     if old.toolbar != new.toolbar {
         rects.extend(old.toolbar.map(|s| s.bounds(w, h)));
         rects.extend(new.toolbar.map(|s| s.bounds(w, h)));
@@ -251,8 +304,30 @@ fn outline_damage(old: Option<Outline>, new: Option<Outline>, rects: &mut Vec<Re
     }
 }
 
+/// Where the guides can look different between two frames: a line that
+/// moved is repainted where it was and where it is, one that stayed put in
+/// the same style not at all.  Each line is one pixel row or column.
+fn guide_damage(
+    old: Option<Guides>,
+    new: Option<Guides>,
+    width: usize,
+    height: usize,
+    rects: &mut Vec<Rect>,
+) {
+    let lines = |g: Option<Guides>| g.map(|g| g.lines(width, height)).unwrap_or_default();
+    let same_style = matches!((old, new), (Some(a), Some(b))
+        if a.color == b.color && a.thickness == b.thickness);
+    let (old_lines, new_lines) = (lines(old), lines(new));
+    for (a, b) in old_lines.into_iter().zip(new_lines) {
+        if !same_style || a != b {
+            rects.push(a);
+            rects.push(b);
+        }
+    }
+}
+
 /// Repaint `scene` inside `clip`: the background, then the outlines, the
-/// crosshair, the toolbar and the loupe, exactly as a full repaint would draw
+/// crosshair, the guides, the toolbar and the loupe, exactly as a full repaint would draw
 /// them there.  `toolbar` and `loupe` are the pixmaps of those sprites.
 #[hotpath::measure]
 pub fn paint(
@@ -277,6 +352,11 @@ pub fn paint(
     if let Some(target) = scene.target {
         for line in target.lines(w, h) {
             fill(pixels, w, line.intersect(&clip), target.color);
+        }
+    }
+    if let Some(guides) = scene.guides {
+        for line in guides.lines(w, h) {
+            fill(pixels, w, line.intersect(&clip), guides.color);
         }
     }
     if let (Some(sprite), Some(pixmap)) = (scene.toolbar, toolbar) {
@@ -313,9 +393,19 @@ mod tests {
             selection: None,
             highlight: None,
             target: None,
+            guides: None,
             toolbar: None,
             loupe: None,
         }
+    }
+
+    fn guides(x: Option<usize>, y: Option<usize>) -> Option<Guides> {
+        Some(Guides {
+            x,
+            y,
+            thickness: 1,
+            color: BORDER,
+        })
     }
 
     fn selection(x0: usize, y0: usize, x1: usize, y1: usize) -> Option<Outline> {
@@ -482,6 +572,33 @@ mod tests {
                 loupe: loupe(210, 140, 3),
                 ..base()
             },
+            Scene {
+                selection: selection(10, 10, 100, 80),
+                guides: guides(Some(100), Some(80)),
+                toolbar: toolbar(90, 1),
+                loupe: loupe(100, 80, 1),
+                ..base()
+            },
+            Scene {
+                selection: selection(10, 10, 110, 90),
+                guides: guides(Some(110), Some(90)),
+                toolbar: toolbar(90, 1),
+                loupe: loupe(110, 90, 2),
+                ..base()
+            },
+            Scene {
+                guides: guides(None, Some(30)),
+                ..base()
+            },
+            Scene {
+                guides: Some(Guides {
+                    x: Some(239),
+                    y: Some(159),
+                    thickness: 2,
+                    color: TINT,
+                }),
+                ..base()
+            },
         ]
     }
 
@@ -582,5 +699,92 @@ mod tests {
         assert!(damage.contains(&Rect::new(100, 80, 140, 130)), "{damage:?}");
         assert!(damage.contains(&Rect::new(110, 90, 150, 140)), "{damage:?}");
         assert_eq!(damage.len(), 2);
+    }
+
+    #[test]
+    fn moving_the_guides_repaints_only_the_old_and_new_lines() {
+        let old = Scene {
+            guides: guides(Some(40), Some(30)),
+            ..base()
+        };
+        let new = Scene {
+            guides: guides(Some(41), Some(32)),
+            ..old
+        };
+        let mut damage = damage(Some(&old), &new);
+        damage.sort_by_key(|r| (r.x0, r.y0, r.x1, r.y1));
+        assert_eq!(
+            damage,
+            vec![
+                Rect::new(0, 30, W, 31),
+                Rect::new(0, 32, W, 33),
+                Rect::new(40, 0, 41, H),
+                Rect::new(41, 0, 42, H),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_guide_that_stays_put_is_not_repainted() {
+        let old = Scene {
+            guides: guides(Some(40), Some(30)),
+            ..base()
+        };
+        let new = Scene {
+            guides: guides(Some(57), Some(30)),
+            ..old
+        };
+        let mut damage = damage(Some(&old), &new);
+        damage.sort_by_key(|r| (r.x0, r.y0, r.x1, r.y1));
+        assert_eq!(
+            damage,
+            vec![Rect::new(40, 0, 41, H), Rect::new(57, 0, 58, H)]
+        );
+    }
+
+    #[test]
+    fn guides_span_the_whole_output() {
+        let scene = Scene {
+            guides: guides(Some(40), Some(30)),
+            ..base()
+        };
+        let pixels = full(&scene);
+        assert!((0..W).all(|x| pixels[30 * W + x] == BORDER));
+        assert!((0..H).all(|y| pixels[y * W + 40] == BORDER));
+        assert_eq!(pixels[31 * W + 41], TINT);
+    }
+
+    #[test]
+    fn guides_cross_every_output_the_pointer_lines_up_with() {
+        // On the output: both lines, at the pointer's physical pixel.
+        assert_eq!(
+            Guides::through((10.6, 20.2), (100.0, 50.0), 2.0, 2, BORDER),
+            Some(Guides {
+                x: Some(21),
+                y: Some(40),
+                thickness: 2,
+                color: BORDER,
+            })
+        );
+        // On the monitor to the right at the same height: only the horizontal.
+        assert_eq!(
+            Guides::through((130.0, 20.0), (100.0, 50.0), 1.0, 1, BORDER),
+            Some(Guides {
+                x: None,
+                y: Some(20),
+                thickness: 1,
+                color: BORDER,
+            })
+        );
+        // Above the output: only the vertical.
+        assert_eq!(
+            Guides::through((5.0, -1.0), (100.0, 50.0), 1.0, 1, BORDER).map(|g| (g.x, g.y)),
+            Some((Some(5), None))
+        );
+        // Diagonally off it: nothing.
+        assert_eq!(
+            Guides::through((100.0, 50.0), (100.0, 50.0), 1.0, 1, BORDER),
+            None
+        );
     }
 }

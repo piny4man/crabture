@@ -15,7 +15,7 @@ use crate::overlay::{
     window_highlight_outline, window_rect_at_point, window_target_crosshair,
 };
 use crate::render;
-use crate::scene::{Outline, Scene, Sprite};
+use crate::scene::{Guides, Outline, Scene, Sprite};
 use crate::session::{CaptureMode, GraphicalPreferences, SessionCommand};
 use image::RgbaImage;
 use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -443,6 +443,7 @@ impl<'a> Ui<'a> {
             SessionCommand::SetFormat(format) => preferences.format = format,
             SessionCommand::SetLocation(location) => preferences.location = location,
             SessionCommand::SetCursor(cursor) => preferences.cursor = cursor,
+            SessionCommand::SetGuides(guides) => preferences.guides = guides,
             SessionCommand::Cancel => self.outcome = Some(Outcome::Cancelled),
             command @ SessionCommand::CopyColor(_) => {
                 self.outcome = Some(Outcome::Command(command));
@@ -489,6 +490,7 @@ impl<'a> Ui<'a> {
             selection: None,
             highlight: None,
             target: None,
+            guides: None,
             toolbar: None,
             loupe: None,
         };
@@ -508,6 +510,20 @@ impl<'a> Ui<'a> {
                 scale,
                 colors.selection_border,
             );
+            if self.preferences().is_some_and(|p| p.guides) {
+                // Unclamped: past the monitor's edge the line is left out.
+                let (x, y) = (
+                    self.pointer.0 - panel.origin.0,
+                    self.pointer.1 - panel.origin.1,
+                );
+                scene.guides = Guides::through(
+                    (f64::from(x), f64::from(y)),
+                    (f64::from(panel.size.0), f64::from(panel.size.1)),
+                    1.0,
+                    scale,
+                    colors.selection_border,
+                );
+            }
         } else if mode == CaptureMode::Window {
             if let Some(rect) = panel.highlighted_window {
                 // The rectangle is physical already; only the border scales.
@@ -738,6 +754,41 @@ mod tests {
         let mut ui = ui_area();
         ui.pointer_moved((300, 300));
         assert!(ui.scene(0).loupe.is_none());
+    }
+
+    #[test]
+    fn g_draws_guides_through_the_pointer_on_every_monitor() {
+        let mut ui = ui_area();
+        ui.pointer_moved((1300, 200));
+        assert_eq!(ui.scene(0).guides, None);
+        ui.key_pressed(Keysym::g);
+        let border = Appearance::bundled().colors.selection_border;
+        let line = |x, y| {
+            Some(Guides {
+                x,
+                y,
+                thickness: 1,
+                color: border,
+            })
+        };
+        // The monitor beside the pointer gets only the horizontal line.
+        assert_eq!(ui.scene(0).guides, line(None, Some(200)));
+        assert_eq!(ui.scene(1).guides, line(Some(300), Some(200)));
+        ui.pointer_moved((400, 500));
+        assert_eq!(ui.scene(0).guides, line(Some(400), Some(500)));
+        assert_eq!(ui.scene(1).guides, line(None, Some(500)));
+        ui.key_pressed(Keysym::G);
+        assert_eq!(ui.scene(0).guides, None);
+    }
+
+    #[test]
+    fn guides_show_only_while_selecting_an_area() {
+        let mut window = ui(Purpose::Hud(GraphicalPreferences {
+            guides: true,
+            ..prefs(CaptureMode::Window)
+        }));
+        window.pointer_moved((300, 300));
+        assert_eq!(window.scene(0).guides, None);
     }
 
     fn ui_area() -> Ui<'static> {

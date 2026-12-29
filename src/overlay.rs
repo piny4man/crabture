@@ -17,7 +17,7 @@ use crate::loupe;
 use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
-use crate::scene::{self, Crosshair, Outline, Rect, Scene, Sprite};
+use crate::scene::{self, Crosshair, Guides, Outline, Rect, Scene, Sprite};
 use crate::session::{
     AreaSelection, CaptureMode, FullScreenSelection, GraphicalPreferences, SessionCommand,
     WindowSelection,
@@ -324,6 +324,7 @@ pub(crate) fn shortcut_session_command(
         Keysym::l | Keysym::L => Some(SessionCommand::SetLocation(preferences.location.next())),
         Keysym::p | Keysym::P => Some(SessionCommand::SetFormat(preferences.format.next())),
         Keysym::c | Keysym::C => Some(SessionCommand::SetCursor(!preferences.cursor)),
+        Keysym::g | Keysym::G => Some(SessionCommand::SetGuides(!preferences.guides)),
         _ => None,
     }
 }
@@ -776,6 +777,8 @@ struct OutputOverlay {
     frozen: Option<FrozenLayer>,
     /// The pointer on this surface, logical; `None` while it is elsewhere.
     pointer: Option<(f64, f64)>,
+    /// The pointer on any output, global logical, for the crosshair guides.
+    guide_point: Option<(f64, f64)>,
     /// The frozen frame's pixels, read by the loupe.
     pixels: Option<FrozenFrame>,
     /// Whether the magnifier loupe follows the pointer (`m` toggles it).
@@ -938,6 +941,7 @@ impl OverlayState {
             last_frame: None,
             pending_sample: None,
             pointer: None,
+            guide_point: None,
             pixels: None,
             show_loupe: true,
             loupe_cache: None,
@@ -1137,6 +1141,10 @@ impl OverlayState {
                 self.preferences.cursor = cursor;
                 self.redraw_all(qh);
             }
+            SessionCommand::SetGuides(guides) => {
+                self.preferences.guides = guides;
+                self.redraw_all(qh);
+            }
             SessionCommand::Capture => {
                 self.hud_result = Some(self.capture_or_error_command());
                 self.exit = true;
@@ -1219,6 +1227,23 @@ impl OutputOverlay {
         }
     }
 
+    /// The crosshair guides this overlay draws now, if any.
+    fn guides(
+        &self,
+        preferences: GraphicalPreferences,
+        hud_active: bool,
+        color: u32,
+    ) -> Option<Guides> {
+        output_guides(
+            self.guide_point,
+            self.output_origin,
+            (self.surface_w, self.surface_h),
+            self.buffer_scale,
+            hud_active.then_some(preferences),
+            color,
+        )
+    }
+
     /// What this overlay draws with the given session state.
     fn frame_key(
         &self,
@@ -1240,6 +1265,7 @@ impl OutputOverlay {
             window_target: self.window_target,
             toolbar: (hud_active && is_active).then_some(self.hovered_button),
             loupe: self.loupe_label(preferences, hud_active),
+            guides: self.guides(preferences, hud_active, 0).map(|g| (g.x, g.y)),
         }
         .visible()
     }
@@ -1393,6 +1419,7 @@ impl OutputOverlay {
                 ),
                 highlight: None,
                 target: None,
+                guides: None,
                 toolbar: None,
                 loupe: None,
             }
@@ -1589,6 +1616,7 @@ impl OutputOverlay {
             selection: None,
             highlight: None,
             target: None,
+            guides: None,
             toolbar: None,
             loupe: None,
         };
@@ -1603,6 +1631,7 @@ impl OutputOverlay {
                 scale,
                 colors.selection_border,
             );
+            scene.guides = self.guides(preferences, true, colors.selection_border);
         } else if preferences.mode == CaptureMode::Window {
             if let Some(rect) = self.highlighted_window {
                 scene.highlight = window_highlight_outline(
@@ -1850,6 +1879,8 @@ struct FrameKey {
     toolbar: Option<Option<usize>>,
     /// What the loupe shows, already `None` where it is hidden.
     loupe: Option<loupe::Label>,
+    /// Where the crosshair guides cross, physical; `None` where they are off.
+    guides: Option<(Option<usize>, Option<usize>)>,
 }
 
 impl FrameKey {
@@ -1873,6 +1904,32 @@ impl FrameKey {
             ..self
         }
     }
+}
+
+/// The guides an output draws for a pointer at global logical `point`: only
+/// in the HUD's area mode with the guides preference on.  `origin` and `size`
+/// are the output's logical position and surface size.
+pub(crate) fn output_guides(
+    point: Option<(f64, f64)>,
+    origin: (i32, i32),
+    size: (u32, u32),
+    scale: i32,
+    preferences: Option<GraphicalPreferences>,
+    color: u32,
+) -> Option<Guides> {
+    let preferences = preferences?;
+    if !preferences.guides || preferences.mode != CaptureMode::Area {
+        return None;
+    }
+    let (x, y) = point?;
+    let scale = scale.max(1);
+    Guides::through(
+        (x - f64::from(origin.0), y - f64::from(origin.1)),
+        (f64::from(size.0), f64::from(size.1)),
+        f64::from(scale),
+        scale as usize,
+        color,
+    )
 }
 
 /// The selection rectangle `draw_selection` paints: the in-progress drag when
@@ -2393,9 +2450,9 @@ impl PointerHandler for OverlayState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        // Deferred (frame-throttled) redraw target.  At most one surface sees
-        // motion per frame, so a single index is sufficient.
-        let mut pending_redraw: Option<usize> = None;
+        // Deferred (frame-throttled) redraw targets.  Motion on one surface
+        // can move the guides on every other one.
+        let mut pending_redraw = vec![false; self.overlays.len()];
 
         for event in events {
             // Route each event to the overlay owning the surface it occurred on.
@@ -2419,6 +2476,17 @@ impl PointerHandler for OverlayState {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }
             ) {
                 self.overlays[idx].pointer = Some((lx, ly));
+                // The guides cross every output: move them on all of them.
+                let origin = self.overlays[idx].output_origin;
+                let global = (lx + f64::from(origin.0), ly + f64::from(origin.1));
+                let (preferences, hud_active) = (self.preferences, self.hud_active);
+                for (other, ov) in self.overlays.iter_mut().enumerate() {
+                    let before = ov.guides(preferences, hud_active, 0);
+                    ov.guide_point = Some(global);
+                    if ov.guides(preferences, hud_active, 0) != before {
+                        pending_redraw[other] = true;
+                    }
+                }
             }
 
             match event.kind {
@@ -2530,7 +2598,7 @@ impl PointerHandler for OverlayState {
                         ov.current = Some((lx, ly));
                         ov.area_drag = Some(AreaDrag::Drawing);
                         ov.selecting = true;
-                        pending_redraw = Some(idx);
+                        pending_redraw[idx] = true;
                     }
                     if button == 0x111 {
                         self.cancelled = true;
@@ -2601,7 +2669,7 @@ impl PointerHandler for OverlayState {
                         }
                         None => {}
                     }
-                    pending_redraw = Some(idx);
+                    pending_redraw[idx] = true;
                 }
                 PointerEventKind::Motion { .. } if self.hud_active => {
                     let preferences = self.preferences;
@@ -2617,7 +2685,7 @@ impl PointerHandler for OverlayState {
                         changed = true;
                     }
                     if changed {
-                        pending_redraw = Some(idx);
+                        pending_redraw[idx] = true;
                     }
                 }
                 _ => {}
@@ -2626,7 +2694,7 @@ impl PointerHandler for OverlayState {
             if matches!(event.kind, PointerEventKind::Motion { .. })
                 && self.overlays[idx].loupe_label(self.preferences, self.hud_active) != loupe_before
             {
-                pending_redraw = Some(idx);
+                pending_redraw[idx] = true;
             }
 
             if let Some((before, selecting)) = motion_before {
@@ -2640,6 +2708,8 @@ impl PointerHandler for OverlayState {
                         InputKind::HudHover
                     } else if after.loupe != before.loupe {
                         InputKind::LoupeMotion
+                    } else if after.guides != before.guides {
+                        InputKind::GuideMotion
                     } else {
                         InputKind::WindowHighlight
                     };
@@ -2648,7 +2718,7 @@ impl PointerHandler for OverlayState {
             }
         }
 
-        if let Some(idx) = pending_redraw {
+        for idx in (0..self.overlays.len()).filter(|&idx| pending_redraw[idx]) {
             self.overlays[idx].dirty = true;
             if !self.overlays[idx].frame_pending {
                 self.overlays[idx].dirty = false;
@@ -2834,6 +2904,49 @@ mod tests {
             window_target: Some((5, 5)),
             toolbar: Some(None),
             loupe: None,
+            guides: None,
+        }
+    }
+
+    #[test]
+    fn guides_reach_every_output_the_pointer_lines_up_with() {
+        let guides = GraphicalPreferences {
+            guides: true,
+            ..GraphicalPreferences::default()
+        };
+        let on = Some(guides);
+        let line = |x, y, thickness| {
+            Some(Guides {
+                x,
+                y,
+                thickness,
+                color: 7,
+            })
+        };
+        // A 2× laptop at the origin, a 1× monitor to its right, lower down.
+        let laptop = |point| output_guides(point, (0, 0), (1280, 800), 2, on, 7);
+        let monitor = |point| output_guides(point, (1280, 400), (1920, 1080), 1, on, 7);
+
+        let on_laptop = Some((100.5, 600.0));
+        assert_eq!(laptop(on_laptop), line(Some(201), Some(1200), 2));
+        assert_eq!(monitor(on_laptop), line(None, Some(200), 1));
+        // Above the monitor's top edge only the laptop gets a horizontal line.
+        let high = Some((1500.0, 100.0));
+        assert_eq!(laptop(high), line(None, Some(200), 2));
+        assert_eq!(monitor(high), line(Some(220), None, 1));
+        assert_eq!(laptop(None), None);
+
+        // Off, outside area mode, and in `--select`: nothing.
+        let off = GraphicalPreferences::default();
+        let window = GraphicalPreferences {
+            mode: CaptureMode::Window,
+            ..guides
+        };
+        for preferences in [Some(off), Some(window), None] {
+            assert_eq!(
+                output_guides(on_laptop, (0, 0), (1280, 800), 2, preferences, 7),
+                None
+            );
         }
     }
 
@@ -3005,6 +3118,7 @@ mod tests {
             location: SaveLocationChoice::CurrentDirectory,
             mode: CaptureMode::Area,
             cursor: true,
+            guides: false,
         };
         let expected_preferences = GraphicalPreferences {
             mode: CaptureMode::FullScreen,
@@ -3048,11 +3162,16 @@ mod tests {
             location: SaveLocationChoice::CurrentDirectory,
             mode: CaptureMode::Area,
             cursor: false,
+            guides: false,
         };
 
         assert_eq!(
             shortcut_session_command(Keysym::c, None, preferences),
             Some(SessionCommand::SetCursor(true))
+        );
+        assert_eq!(
+            shortcut_session_command(Keysym::g, None, preferences),
+            Some(SessionCommand::SetGuides(true))
         );
         assert_eq!(
             shortcut_session_command(Keysym::a, Some("eDP-1".to_string()), preferences),
@@ -3167,6 +3286,7 @@ mod tests {
             selection: None,
             highlight,
             target,
+            guides: None,
             toolbar: None,
             loupe: None,
         };
@@ -3498,6 +3618,7 @@ mod hotpath_profile {
             ),
             highlight: window_highlight_outline((5, 5, 50, 40), pw, ph, scale, 1, 2),
             target: None,
+            guides: None,
             toolbar: toolbar.as_ref().map(|(pixmap, ox, oy)| Sprite {
                 ox: *ox,
                 oy: *oy,
