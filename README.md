@@ -153,6 +153,9 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `A`: Area mode. Drag to draw a selection, adjust it, then press `Enter` or click `CAPTURE`.
 - `W`: Window mode. Move over or click a window target; click captures the selected target.
 - `Space`: Switches from area mode to window mode.
+- Arrow keys: Move the area selection 1 pixel; with `Shift`, 10 pixels. `Alt`+arrows resize it from the bottom-right corner. Steps are physical pixels of the captured image, so on a scaled (HiDPI) monitor one step is one pixel of the screenshot. Holding a key repeats it.
+- Exact size: type digits, `x`, digits (for example `1280x720`), then `Enter` to resize the selection, keeping its top-left corner, or center a new one on the monitor. `Escape` cancels only the typing. Sizes are physical pixels too.
+- Size label: a `W×H` label next to the area selection shows its size in physical pixels, or the size being typed. `--select` shows it too, but takes no keys.
 - `F`: Full-screen mode. Captures the current display immediately.
 - `O`: Cycle output between clipboard, save, and copy plus save.
 - `L`: Cycle save location between screenshots directory and current directory.

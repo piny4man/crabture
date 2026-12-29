@@ -17,6 +17,7 @@ use crate::appearance::Appearance;
 use crate::open::WindowRect;
 use crate::perf;
 use crate::scene::{self, Rect, Scene};
+use crate::selection::{self, KeyModifiers};
 use crate::session::GraphicalPreferences;
 use crate::{LogicalOutput, OutputSnapshot};
 use anyhow::{Context, Result, bail};
@@ -33,7 +34,8 @@ use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, Cursor,
-    EventMask, Gcontext, GrabMode, GrabStatus, MapState, Screen, StackMode, Window, WindowClass,
+    EventMask, Gcontext, GrabMode, GrabStatus, KeyButMask, MapState, Screen, StackMode, Window,
+    WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -338,8 +340,17 @@ impl X11 {
                     Event::ButtonRelease(e) => {
                         ui.button_released(e.detail, (i32::from(e.root_x), i32::from(e.root_y)));
                     }
-                    Event::KeyPress(e) if released != Some((e.detail, e.time)) => {
-                        ui.key_pressed(keyboard.keysym(e.detail, u16::from(e.state)));
+                    Event::KeyPress(e) => {
+                        let state = u16::from(e.state);
+                        let keysym = keyboard.keysym(e.detail, state);
+                        // Only the arrows repeat: they nudge the selection.
+                        if released != Some((e.detail, e.time)) || selection::is_arrow(keysym) {
+                            ui.set_modifiers(KeyModifiers {
+                                shift: state & u16::from(KeyButMask::SHIFT) != 0,
+                                alt: state & u16::from(KeyButMask::MOD1) != 0,
+                            });
+                            ui.key_pressed(keysym);
+                        }
                     }
                     Event::KeyRelease(e) => released = Some((e.detail, e.time)),
                     Event::Expose(e) => {
@@ -366,8 +377,9 @@ impl X11 {
         for (idx, window) in windows.iter_mut().enumerate() {
             let scene = ui.scene(idx);
             let toolbar = scene.toolbar.and_then(|_| ui.toolbar_pixmap());
+            let label = scene.label.and_then(|_| ui.label_pixmap());
             let loupe = scene.loupe.and_then(|_| ui.loupe_pixmap());
-            window.show(self, scene, toolbar, loupe)?;
+            window.show(self, scene, toolbar, label, loupe)?;
         }
         Ok(())
     }
@@ -493,10 +505,11 @@ impl<'a> OverlayWindow<'a> {
         x11: &X11,
         scene: Scene,
         toolbar: Option<&Pixmap>,
+        label: Option<&Pixmap>,
         loupe: Option<&Pixmap>,
     ) -> Result<()> {
         for rect in scene::damage(self.scene.as_ref(), &scene) {
-            scene::paint(&mut self.overlay, &scene, toolbar, loupe, rect);
+            scene::paint(&mut self.overlay, &scene, toolbar, label, loupe, rect);
             self.put(x11, rect)?;
         }
         self.scene = Some(scene);
