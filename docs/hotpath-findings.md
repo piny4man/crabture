@@ -305,6 +305,30 @@ n = 20 per row:
 - Still unmeasured: a real X server with a window manager, several RandR
   monitors, and `Xft.dpi` scaling.
 
+## Magnifier loupe (NUKE-322, 2026-12-29)
+
+The loupe is drawn by `loupe::draw_loupe` and cached by its label (pointer
+pixel, selection size, copy hint), so it is only redrawn when one of those
+changes. Budget: `draw_loupe` ≤ 2 ms per frame, pointer feedback p95 ≤ 25 ms.
+
+X11, on the nested `Xwayland :7 -geometry 2880x1800` server, HUD in area
+mode, 200 `xdotool mousemove` steps 10 ms apart, 3 sessions per row
+(n ≈ 193–201 repaints per session):
+
+| | `draw_loupe` p50 / p95 | `scene::paint` p50 / p95 | `x11::composite` p50 / p95 |
+| --- | --- | --- | --- |
+| scale 1 | 85–86 / 102–107 µs | 62 / 84–93 µs | 108–113 / 153–165 µs |
+| scale 2 (`Xft.dpi: 192`) | 84–92 / 101–119 µs | 61–63 / 73–89 µs | 107–111 / 148–170 µs |
+
+- `draw_loupe` costs about 0.1 ms at p95, about 5% of its budget. Scale 2
+  doubles the sprite's side but the 225 cells dominate, so the cost barely
+  moves.
+- With the loupe hidden (`m`), motion changes nothing on screen, and a
+  session repaints only 2–9 times.
+- Still unmeasured: Wayland `loupe-motion-input-to-present`. Scripting pointer
+  motion there needs `ydotoold`, which moves the real pointer. Measure it by
+  hand with `CRABTURE_PERF=1` in area mode while moving the mouse.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

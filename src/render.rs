@@ -108,7 +108,7 @@ pub struct ToolButton {
 }
 
 /// Measure the advance width of `text` at the given pixel size.
-fn text_width(font: &FontVec, text: &str, px: f32) -> f32 {
+pub(crate) fn text_width(font: &FontVec, text: &str, px: f32) -> f32 {
     let scaled = font.as_scaled(px);
     text.chars()
         .map(|c| scaled.h_advance(scaled.glyph_id(c)))
@@ -472,7 +472,7 @@ fn blend_px(data: &mut [u8], idx: usize, r: u8, g: u8, b: u8, a: u8) {
 
 /// Draw `text` with its left edge at `x` and baseline at `baseline`.
 #[hotpath::measure]
-fn draw_text(
+pub(crate) fn draw_text(
     pm: &mut Pixmap,
     font: &FontVec,
     x: f32,

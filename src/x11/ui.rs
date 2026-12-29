@@ -5,17 +5,19 @@
 //! pixels (physical divided by the integer UI scale), like on Wayland.
 
 use crate::appearance::Appearance;
+use crate::loupe;
 use crate::open::WindowRect;
 use crate::overlay::{
     AreaDrag, CLEAR_PIXEL, OverlayResult, SelectionRect, capture_window_command,
-    clamp_selection_rect, confirmed_capture_command, hit_resize_handle, mode_selection_command,
-    move_selection_rect, point_in_rect, resize_selection_rect, selection_outline,
-    selection_rect_from_drag, shortcut_session_command, window_highlight_outline,
-    window_rect_at_point, window_target_crosshair,
+    clamp_selection_rect, confirmed_capture_command, drawn_selection_rect, hit_resize_handle,
+    mode_selection_command, move_selection_rect, point_in_rect, resize_selection_rect,
+    selection_outline, selection_rect_from_drag, shortcut_session_command,
+    window_highlight_outline, window_rect_at_point, window_target_crosshair,
 };
 use crate::render;
 use crate::scene::{Outline, Scene, Sprite};
 use crate::session::{CaptureMode, GraphicalPreferences, SessionCommand};
+use image::RgbaImage;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use tiny_skia::Pixmap;
 
@@ -91,7 +93,14 @@ struct Toolbar {
     sprite: Sprite,
 }
 
-pub struct Ui {
+/// The loupe as last drawn, with what it shows.
+struct Loupe {
+    label: loupe::Label,
+    pixmap: Pixmap,
+    generation: u64,
+}
+
+pub struct Ui<'a> {
     purpose: Purpose,
     appearance: Appearance,
     scale: usize,
@@ -107,9 +116,15 @@ pub struct Ui {
     outcome: Option<Outcome>,
     /// Whether the frozen screen on show has the pointer drawn in.
     frame_cursor: bool,
+    /// Each monitor's frozen screen, read by the loupe; empty for none.
+    frames: Vec<&'a RgbaImage>,
+    /// Whether the magnifier loupe follows the pointer (`m` toggles it).
+    show_loupe: bool,
+    loupe: Option<Loupe>,
+    loupe_generation: u64,
 }
 
-impl Ui {
+impl<'a> Ui<'a> {
     /// `monitors` are `(name, origin, size)`; there must be at least one.
     pub fn new(
         purpose: Purpose,
@@ -147,9 +162,19 @@ impl Ui {
             toolbar: None,
             toolbar_generation: 0,
             outcome: None,
+            frames: Vec::new(),
+            show_loupe: true,
+            loupe: None,
+            loupe_generation: 0,
         };
         ui.pointer_moved(pointer);
         ui
+    }
+
+    /// Let the loupe read each monitor's frozen screen, in monitor order.
+    pub fn with_frames(mut self, frames: Vec<&'a RgbaImage>) -> Self {
+        self.frames = frames;
+        self
     }
 
     pub fn outcome(&self) -> Option<&Outcome> {
@@ -352,15 +377,24 @@ impl Ui {
     }
 
     pub fn key_pressed(&mut self, keysym: Keysym) {
-        if keysym == Keysym::Escape {
-            self.cancel();
-            return;
+        match keysym {
+            Keysym::Escape => return self.cancel(),
+            Keysym::m | Keysym::M => {
+                self.show_loupe = !self.show_loupe;
+                return;
+            }
+            _ => {}
         }
         let Some(preferences) = self.preferences() else {
             return;
         };
         match keysym {
             Keysym::Return => self.apply(SessionCommand::Capture),
+            Keysym::x | Keysym::X => {
+                if let Some(color) = self.loupe_color() {
+                    self.apply(SessionCommand::CopyColor(color));
+                }
+            }
             Keysym::space if preferences.mode == CaptureMode::Area => {
                 for panel in &mut self.panels {
                     panel.clear_selection();
@@ -394,6 +428,9 @@ impl Ui {
             SessionCommand::SetLocation(location) => preferences.location = location,
             SessionCommand::SetCursor(cursor) => preferences.cursor = cursor,
             SessionCommand::Cancel => self.outcome = Some(Outcome::Cancelled),
+            command @ SessionCommand::CopyColor(_) => {
+                self.outcome = Some(Outcome::Command(command));
+            }
             SessionCommand::Capture => {
                 // The pointer may have left the monitor with the selection.
                 let selected = (preferences.mode == CaptureMode::Area)
@@ -437,6 +474,7 @@ impl Ui {
             highlight: None,
             target: None,
             toolbar: None,
+            loupe: None,
         };
         let mode = self.preferences().map_or(CaptureMode::Area, |p| p.mode);
         if mode == CaptureMode::Area {
@@ -476,7 +514,98 @@ impl Ui {
         if idx == self.active {
             scene.toolbar = self.render_toolbar();
         }
+        scene.loupe = self.render_loupe(idx);
         scene
+    }
+
+    /// What the loupe on monitor `idx` shows, or `None` while it is hidden:
+    /// toggled off, the pointer elsewhere or over the toolbar, outside area
+    /// selection, or no frozen screen to read.
+    fn loupe_label(&self, idx: usize) -> Option<loupe::Label> {
+        let mode = self.preferences().map(|p| p.mode);
+        if !self.show_loupe || idx != self.active || mode.is_some_and(|m| m != CaptureMode::Area) {
+            return None;
+        }
+        let frame = self.frames.get(idx)?;
+        let panel = &self.panels[idx];
+        if panel.area_drag.is_none() && !panel.contains(self.pointer) {
+            return None;
+        }
+        let (x, y) = panel.local(self.pointer);
+        if mode.is_some()
+            && let Some(toolbar) = &self.toolbar
+        {
+            let s = toolbar.sprite;
+            if x >= s.ox && y >= s.oy && x < s.ox + s.width as i32 && y < s.oy + s.height as i32 {
+                return None;
+            }
+        }
+        let (fw, fh) = frame.dimensions();
+        if fw == 0 || fh == 0 {
+            return None;
+        }
+        let at = (
+            (x.max(0) as usize).min(fw as usize - 1),
+            (y.max(0) as usize).min(fh as usize - 1),
+        );
+        let selection = drawn_selection_rect(panel.start, panel.current, panel.selection)
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
+            .map(|(_, _, w, h)| (w as usize, h as usize));
+        Some(loupe::Label {
+            at,
+            selection,
+            copy_hint: mode.is_some(),
+        })
+    }
+
+    /// The color under the active loupe's center, as `#rrggbb`.
+    fn loupe_color(&self) -> Option<String> {
+        let label = self.loupe_label(self.active)?;
+        let frame = self.frames.get(self.active)?;
+        Some(loupe::hex(rgb(frame, label.at.0, label.at.1)))
+    }
+
+    /// The loupe sprite on monitor `idx`, drawn again only when what it
+    /// shows changed.
+    fn render_loupe(&mut self, idx: usize) -> Option<Sprite> {
+        let label = self.loupe_label(idx)?;
+        let frame = *self.frames.get(idx)?;
+        let scale = self.scale as f64;
+        if self.loupe.as_ref().is_none_or(|l| l.label != label) {
+            let (fw, fh) = frame.dimensions();
+            let sample = loupe::sample(fw as usize, fh as usize, label.at, |y, x0, out| {
+                for (i, px) in out.iter_mut().enumerate() {
+                    *px = rgb(frame, x0 + i, y);
+                }
+            });
+            self.loupe_generation += 1;
+            self.loupe = Some(Loupe {
+                label,
+                pixmap: loupe::draw_loupe(&sample, &label, scale, &self.appearance),
+                generation: self.loupe_generation,
+            });
+        }
+        let loupe = self.loupe.as_ref()?;
+        let size = (
+            loupe.pixmap.width() as usize,
+            loupe.pixmap.height() as usize,
+        );
+        let panel = &self.panels[idx];
+        let (x, y) = panel.local(self.pointer);
+        let screen = (panel.size.0 as usize, panel.size.1 as usize);
+        let (ox, oy) = loupe::place((x.max(0) as usize, y.max(0) as usize), size, screen, scale);
+        Some(Sprite {
+            ox,
+            oy,
+            width: size.0,
+            height: size.1,
+            generation: loupe.generation,
+        })
+    }
+
+    /// The pixmap of the loupe in the last [`Ui::scene`] that had one.
+    pub fn loupe_pixmap(&self) -> Option<&Pixmap> {
+        self.loupe.as_ref().map(|l| &l.pixmap)
     }
 
     /// The pixmap of the toolbar in the last [`Ui::scene`] that had one.
@@ -512,6 +641,12 @@ impl Ui {
     }
 }
 
+/// The pixel at `(x, y)` of a frozen screen as `0xrrggbb`.
+fn rgb(frame: &RgbaImage, x: usize, y: usize) -> u32 {
+    let [r, g, b, _] = frame.get_pixel(x as u32, y as u32).0;
+    u32::from_be_bytes([0, r, g, b])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,7 +660,7 @@ mod tests {
     }
 
     /// Two 1000×800 monitors side by side, with a window on each.
-    fn ui(purpose: Purpose) -> Ui {
+    fn ui(purpose: Purpose) -> Ui<'static> {
         Ui::new(
             purpose,
             Appearance::bundled(),
@@ -537,6 +672,68 @@ mod tests {
             vec![(1100, 50, 300, 200), (100, 50, 300, 200)],
             (10, 10),
         )
+    }
+
+    /// A frozen 1000×800 monitor, black but for one colored pixel.
+    fn frame(at: (u32, u32), rgb: [u8; 3]) -> RgbaImage {
+        let mut image = RgbaImage::from_pixel(1000, 800, image::Rgba([0, 0, 0, 255]));
+        image.put_pixel(at.0, at.1, image::Rgba([rgb[0], rgb[1], rgb[2], 255]));
+        image
+    }
+
+    #[test]
+    fn m_hides_and_shows_the_loupe() {
+        let (left, right) = (frame((0, 0), [0; 3]), frame((0, 0), [0; 3]));
+        for purpose in [Purpose::Hud(prefs(CaptureMode::Area)), Purpose::Select] {
+            let mut ui = ui(purpose).with_frames(vec![&left, &right]);
+            ui.pointer_moved((300, 300));
+            assert!(ui.scene(0).loupe.is_some());
+            assert!(ui.loupe_pixmap().is_some());
+            // It follows the pointer to the other monitor.
+            ui.pointer_moved((1300, 300));
+            assert!(ui.scene(0).loupe.is_none());
+            assert!(ui.scene(1).loupe.is_some());
+            ui.key_pressed(Keysym::m);
+            assert!(ui.scene(1).loupe.is_none());
+            ui.key_pressed(Keysym::M);
+            assert!(ui.scene(1).loupe.is_some());
+        }
+    }
+
+    #[test]
+    fn the_loupe_shows_only_while_selecting_an_area() {
+        let (left, right) = (frame((0, 0), [0; 3]), frame((0, 0), [0; 3]));
+        let mut window =
+            ui(Purpose::Hud(prefs(CaptureMode::Window))).with_frames(vec![&left, &right]);
+        window.pointer_moved((300, 300));
+        assert!(window.scene(0).loupe.is_none());
+        // Nor without a frozen screen to read.
+        let mut ui = ui_area();
+        ui.pointer_moved((300, 300));
+        assert!(ui.scene(0).loupe.is_none());
+    }
+
+    fn ui_area() -> Ui<'static> {
+        ui(Purpose::Hud(prefs(CaptureMode::Area)))
+    }
+
+    #[test]
+    fn x_copies_the_color_under_the_pointer() {
+        let left = frame((0, 0), [0; 3]);
+        let right = frame((300, 200), [0x12, 0xab, 0xef]);
+        let mut hud = ui_area().with_frames(vec![&left, &right]);
+        hud.pointer_moved((1300, 200));
+        hud.key_pressed(Keysym::x);
+        assert_eq!(
+            hud.into_outcome(),
+            Outcome::Command(SessionCommand::CopyColor("#12abef".to_string()))
+        );
+
+        // `--select` has no clipboard copy.
+        let mut select = ui(Purpose::Select).with_frames(vec![&left, &right]);
+        select.pointer_moved((1300, 200));
+        select.key_pressed(Keysym::x);
+        assert_eq!(select.outcome(), None);
     }
 
     fn drag(ui: &mut Ui, from: (i32, i32), to: (i32, i32)) {

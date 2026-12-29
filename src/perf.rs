@@ -24,6 +24,8 @@ pub enum InputKind {
     AreaDrag,
     /// Drawing the selection in the legacy `--select` overlay.
     SelectDrag,
+    /// Moving the magnifier loupe without dragging a selection.
+    LoupeMotion,
     /// Moving over windows in window mode (highlight or crosshair).
     WindowHighlight,
     /// Moving onto or off a toolbar button.
@@ -40,6 +42,7 @@ impl InputKind {
         match self {
             Self::AreaDrag => "area-drag-input-to-present",
             Self::SelectDrag => "select-drag-input-to-present",
+            Self::LoupeMotion => "loupe-motion-input-to-present",
             Self::WindowHighlight => "window-highlight-input-to-present",
             Self::HudHover => "hud-hover-input-to-present",
             Self::HudPress => "hud-press-input-to-present",
@@ -52,6 +55,7 @@ impl InputKind {
         match self {
             Self::AreaDrag => "area-drag-input-unanswered",
             Self::SelectDrag => "select-drag-input-unanswered",
+            Self::LoupeMotion => "loupe-motion-input-unanswered",
             Self::WindowHighlight => "window-highlight-input-unanswered",
             Self::HudHover => "hud-hover-input-unanswered",
             Self::HudPress => "hud-press-input-unanswered",
@@ -180,9 +184,10 @@ impl OpenProbe {
 mod tests {
     use super::*;
 
-    const ALL: [InputKind; 6] = [
+    const ALL: [InputKind; 7] = [
         InputKind::AreaDrag,
         InputKind::SelectDrag,
+        InputKind::LoupeMotion,
         InputKind::WindowHighlight,
         InputKind::HudHover,
         InputKind::HudPress,
@@ -218,6 +223,7 @@ mod tests {
             [
                 "area-drag-input-to-present",
                 "select-drag-input-to-present",
+                "loupe-motion-input-to-present",
                 "window-highlight-input-to-present",
                 "hud-hover-input-to-present",
                 "hud-press-input-to-present",

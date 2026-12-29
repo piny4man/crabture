@@ -60,6 +60,36 @@ impl FrozenFrame {
     pub fn byte_len(&self) -> usize {
         self.stride as usize * self.height as usize
     }
+
+    /// Another handle to the same frame, for reading its pixels while the
+    /// compositor shows it.
+    pub fn try_clone(&self) -> Option<Self> {
+        Some(Self {
+            output: self.output.clone(),
+            memory: self.memory.try_clone().ok()?,
+            ..*self
+        })
+    }
+
+    /// Fill `out`, at most 64 pixels, with the pixels `x0..x0 + out.len()` of
+    /// row `y`, as `0xrrggbb`.
+    pub fn read_row(&self, y: usize, x0: usize, out: &mut [u32]) -> std::io::Result<()> {
+        let mut bytes = [0u8; 4 * 64];
+        let bytes = bytes
+            .get_mut(..out.len() * 4)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let offset = y as u64 * u64::from(self.stride) + x0 as u64 * 4;
+        self.memory.read_exact_at(bytes, offset)?;
+        let rgba = self.format == wl_shm::Format::Xbgr8888;
+        for (px, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *px = if rgba {
+                u32::from_be_bytes([0, b[0], b[1], b[2]])
+            } else {
+                u32::from_be_bytes([0, b[2], b[1], b[0]])
+            };
+        }
+        Ok(())
+    }
 }
 
 /// wlr-screencopy's `overlay_cursor` argument: non-zero asks the compositor
@@ -191,6 +221,26 @@ mod tests {
             rgba.frozen("DP-1").unwrap().format,
             wl_shm::Format::Xbgr8888
         );
+    }
+
+    #[test]
+    fn frozen_rows_are_read_as_rgb() {
+        // Two rows of three pixels, padded to a 16 byte stride.
+        let bytes = [
+            1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 99, 99, 99, 99, //
+            10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0, 99, 99, 99, 99,
+        ];
+        let mut out = [0; 2];
+        let bgra = frame(&bytes, 3, 2, 16, PixelOrder::Bgra)
+            .frozen("DP-1")
+            .unwrap();
+        bgra.read_row(1, 1, &mut out).unwrap();
+        assert_eq!(out, [0x0f0e0d, 0x121110]);
+        let rgba = frame(&bytes, 3, 2, 16, PixelOrder::Rgba)
+            .frozen("DP-1")
+            .unwrap();
+        rgba.try_clone().unwrap().read_row(0, 0, &mut out).unwrap();
+        assert_eq!(out, [0x010203, 0x040506]);
     }
 
     #[test]

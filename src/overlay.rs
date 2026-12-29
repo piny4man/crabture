@@ -13,6 +13,7 @@
 
 use crate::appearance::{Appearance, ColorSet, FontKey};
 use crate::frame::FrozenFrame;
+use crate::loupe;
 use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
@@ -659,6 +660,16 @@ struct ToolbarCache {
     generation: u64,
 }
 
+/// The rendered loupe and what it shows, so pointer motion within one frame
+/// pixel only moves it instead of sampling and drawing it again.
+struct LoupeCache {
+    label: loupe::Label,
+    scale: usize,
+    pixmap: tiny_skia::Pixmap,
+    /// Distinguishes this rendering from earlier ones in [`Sprite`]s.
+    generation: u64,
+}
+
 /// A persistent wl_shm buffer and the frame it currently shows.
 struct FrameBuffer {
     buffer: Buffer,
@@ -725,6 +736,15 @@ struct OutputOverlay {
     output_name: Option<String>,
     /// The frozen frame shown under this overlay, once the capture is done.
     frozen: Option<FrozenLayer>,
+    /// The pointer on this surface, logical; `None` while it is elsewhere.
+    pointer: Option<(f64, f64)>,
+    /// The frozen frame's pixels, read by the loupe.
+    pixels: Option<FrozenFrame>,
+    /// Whether the magnifier loupe follows the pointer (`m` toggles it).
+    show_loupe: bool,
+    loupe_cache: Option<LoupeCache>,
+    /// Bumped whenever the loupe is drawn again.
+    loupe_generation: u64,
 
     /// True when this surface changed and needs a redraw.
     dirty: bool,
@@ -874,6 +894,11 @@ impl OverlayState {
             first_configure: true,
             last_frame: None,
             pending_sample: None,
+            pointer: None,
+            pixels: None,
+            show_loupe: true,
+            loupe_cache: None,
+            loupe_generation: 0,
         });
     }
 
@@ -1067,7 +1092,8 @@ impl OverlayState {
             }
             SessionCommand::CaptureArea(_, _)
             | SessionCommand::CaptureWindow(_, _)
-            | SessionCommand::CaptureFullScreen(_, _) => {
+            | SessionCommand::CaptureFullScreen(_, _)
+            | SessionCommand::CopyColor(_) => {
                 self.hud_result = Some(command);
                 self.exit = true;
             }
@@ -1158,8 +1184,106 @@ impl OutputOverlay {
             window_highlight: self.highlighted_window,
             window_target: self.window_target,
             toolbar: (hud_active && is_active).then_some(self.hovered_button),
+            loupe: self.loupe_label(preferences, hud_active),
         }
         .visible()
+    }
+
+    /// What the loupe shows now, or `None` while it is hidden: toggled off,
+    /// no frozen frame yet, no pointer here, outside area selection, or over
+    /// the toolbar it would cover.
+    fn loupe_label(
+        &self,
+        preferences: GraphicalPreferences,
+        hud_active: bool,
+    ) -> Option<loupe::Label> {
+        if !self.show_loupe || (hud_active && preferences.mode != CaptureMode::Area) {
+            return None;
+        }
+        let pixels = self.pixels.as_ref()?;
+        let (lx, ly) = self.pointer?;
+        if hud_active && let Some(c) = &self.toolbar_cache {
+            let scale = self.buffer_scale.max(1) as f64;
+            let (px, py) = (lx * scale, ly * scale);
+            let (x0, y0) = (c.ox as f64, c.oy as f64);
+            if px >= x0
+                && py >= y0
+                && px < x0 + c.pixmap.width() as f64
+                && py < y0 + c.pixmap.height() as f64
+            {
+                return None;
+            }
+        }
+        let surface = (self.surface_w, self.surface_h);
+        let frame = (pixels.width, pixels.height);
+        let at = frame_pixel((lx, ly), surface, frame)?;
+        let selection = drawn_selection_rect(self.start, self.current, self.selection)
+            .filter(|&(_, _, w, h)| w > 0 && h > 0)
+            .map(|rect| frame_size(rect, surface, frame));
+        Some(loupe::Label {
+            at,
+            selection,
+            copy_hint: hud_active,
+        })
+    }
+
+    /// The color under the loupe's center, as `#rrggbb`.
+    fn loupe_color(&self, preferences: GraphicalPreferences, hud_active: bool) -> Option<String> {
+        let label = self.loupe_label(preferences, hud_active)?;
+        let mut px = [0u32; 1];
+        self.pixels
+            .as_ref()?
+            .read_row(label.at.1, label.at.0, &mut px)
+            .ok()?;
+        Some(loupe::hex(px[0]))
+    }
+
+    /// The loupe sprite for `label` near the pointer on a `screen`-sized
+    /// buffer, drawing the loupe again only when what it shows changed.
+    fn loupe_sprite(
+        &mut self,
+        label: loupe::Label,
+        scale: usize,
+        appearance: &Appearance,
+        screen: (usize, usize),
+    ) -> Option<Sprite> {
+        let (lx, ly) = self.pointer?;
+        let hit = self
+            .loupe_cache
+            .as_ref()
+            .is_some_and(|c| c.label == label && c.scale == scale);
+        if !hit {
+            let pixels = self.pixels.as_ref()?;
+            let (fw, fh) = (pixels.width as usize, pixels.height as usize);
+            let sample = loupe::sample(fw, fh, label.at, |y, x0, out| {
+                if pixels.read_row(y, x0, out).is_err() {
+                    out.fill(0);
+                }
+            });
+            let pixmap = loupe::draw_loupe(&sample, &label, scale as f64, appearance);
+            self.loupe_generation += 1;
+            self.loupe_cache = Some(LoupeCache {
+                label,
+                scale,
+                pixmap,
+                generation: self.loupe_generation,
+            });
+        }
+        let cache = self.loupe_cache.as_ref()?;
+        let size = (
+            cache.pixmap.width() as usize,
+            cache.pixmap.height() as usize,
+        );
+        let s = scale as f64;
+        let pointer = ((lx * s).max(0.0) as usize, (ly * s).max(0.0) as usize);
+        let (ox, oy) = loupe::place(pointer, size, screen, s);
+        Some(Sprite {
+            ox,
+            oy,
+            width: size.0,
+            height: size.1,
+            generation: cache.generation,
+        })
     }
 
     /// Paint the current frame into a free buffer without showing it.  Returns
@@ -1196,7 +1320,7 @@ impl OutputOverlay {
             }
         }
 
-        let scene = if hud_active {
+        let mut scene = if hud_active {
             self.hud_scene(lw, lh, scale, preferences, appearance, is_active)
         } else {
             Scene {
@@ -1215,8 +1339,12 @@ impl OutputOverlay {
                 highlight: None,
                 target: None,
                 toolbar: None,
+                loupe: None,
             }
         };
+        scene.loupe = self
+            .loupe_label(preferences, hud_active)
+            .and_then(|label| self.loupe_sprite(label, scale, appearance, (pw, ph)));
 
         // Repaint a released buffer only where it differs from this frame.
         // Buffers persist across frames and remember what they show, so with
@@ -1233,8 +1361,13 @@ impl OutputOverlay {
             .as_ref()
             .filter(|_| scene.toolbar.is_some())
             .map(|c| &c.pixmap);
+        let loupe = self
+            .loupe_cache
+            .as_ref()
+            .filter(|_| scene.loupe.is_some())
+            .map(|c| &c.pixmap);
         for rect in scene::damage(frame.scene.as_ref(), &scene) {
-            scene::paint(pixels, &scene, toolbar, rect);
+            scene::paint(pixels, &scene, toolbar, loupe, rect);
         }
         frame.scene = Some(scene);
         Some((slot, scene))
@@ -1273,6 +1406,11 @@ impl OutputOverlay {
             && self.frozen.is_none()
             && let Some(frame) = gate.take_frozen(name)
         {
+            // The loupe reads the frame this frame was painted without.
+            self.pixels = frame.try_clone();
+            if self.pixels.is_some() && self.pointer.is_some() {
+                self.dirty = true;
+            }
             self.frozen = FrozenLayer::show(
                 globals,
                 shm.wl_shm(),
@@ -1397,6 +1535,7 @@ impl OutputOverlay {
             highlight: None,
             target: None,
             toolbar: None,
+            loupe: None,
         };
         if preferences.mode == CaptureMode::Area {
             scene.background = colors.overlay;
@@ -1654,6 +1793,8 @@ struct FrameKey {
     window_target: Option<(u32, u32)>,
     /// `Some(hovered button)` when this output composites the toolbar.
     toolbar: Option<Option<usize>>,
+    /// What the loupe shows, already `None` where it is hidden.
+    loupe: Option<loupe::Label>,
 }
 
 impl FrameKey {
@@ -1681,7 +1822,7 @@ impl FrameKey {
 
 /// The selection rectangle `draw_selection` paints: the in-progress drag when
 /// there is one, else the committed selection.  All inputs are physical.
-fn drawn_selection_rect(
+pub(crate) fn drawn_selection_rect(
     start: Option<(f64, f64)>,
     current: Option<(f64, f64)>,
     selection: Option<SelectionRect>,
@@ -1691,6 +1832,37 @@ fn drawn_selection_rect(
     } else {
         selection
     }
+}
+
+/// The frame pixel under a logical `pointer` on a `surface`-sized output
+/// whose frozen frame is `frame` pixels; `None` while either is empty.
+fn frame_pixel(
+    pointer: (f64, f64),
+    surface: (u32, u32),
+    frame: (u32, u32),
+) -> Option<(usize, usize)> {
+    let (lw, lh) = surface;
+    let (fw, fh) = frame;
+    if lw == 0 || lh == 0 || fw == 0 || fh == 0 {
+        return None;
+    }
+    let axis = |p: f64, l: u32, f: u32| {
+        ((p.max(0.0) * f as f64 / l as f64).floor() as usize).min(f as usize - 1)
+    };
+    Some((axis(pointer.0, lw, fw), axis(pointer.1, lh, fh)))
+}
+
+/// A logical selection's size in frame pixels (see [`frame_pixel`]).
+fn frame_size(rect: SelectionRect, surface: (u32, u32), frame: (u32, u32)) -> (usize, usize) {
+    let (_, _, w, h) = rect;
+    let axis = |len: u32, l: u32, f: u32| {
+        if l == 0 {
+            0
+        } else {
+            (len as f64 * f as f64 / l as f64).round() as usize
+        }
+    };
+    (axis(w, surface.0, frame.0), axis(h, surface.1, frame.1))
 }
 
 /// Scale an optional logical point into physical pixel coordinates.
@@ -2051,6 +2223,17 @@ impl KeyboardHandler for OverlayState {
         _: u32,
         event: KeyEvent,
     ) {
+        if matches!(event.keysym, Keysym::m | Keysym::M) {
+            if self.hud_active {
+                self.perf_input(InputKind::Key);
+            }
+            let show = !self.overlays.iter().all(|ov| ov.show_loupe);
+            for ov in &mut self.overlays {
+                ov.show_loupe = show;
+            }
+            self.redraw_all(qh);
+            return;
+        }
         if !self.hud_active {
             if event.keysym == Keysym::Escape {
                 self.cancelled = true;
@@ -2067,6 +2250,16 @@ impl KeyboardHandler for OverlayState {
             Keysym::Return => {
                 self.hud_result = Some(self.capture_or_error_command());
                 self.exit = true;
+            }
+            Keysym::x | Keysym::X => {
+                let preferences = self.preferences;
+                if let Some(color) = self
+                    .active_index()
+                    .and_then(|idx| self.overlays[idx].loupe_color(preferences, true))
+                {
+                    self.hud_result = Some(SessionCommand::CopyColor(color));
+                    self.exit = true;
+                }
             }
             Keysym::space if self.preferences.mode == CaptureMode::Area => {
                 self.perf_input(InputKind::Key);
@@ -2152,7 +2345,22 @@ impl PointerHandler for OverlayState {
                 && matches!(event.kind, PointerEventKind::Motion { .. }))
             .then(|| (self.frame_key(idx), self.overlays[idx].selecting));
 
+            // The loupe follows the pointer: redraw when what it shows moves.
+            let loupe_before = self.overlays[idx].loupe_label(self.preferences, self.hud_active);
+            if matches!(
+                event.kind,
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. }
+            ) {
+                self.overlays[idx].pointer = Some((lx, ly));
+            }
+
             match event.kind {
+                PointerEventKind::Leave { .. } => {
+                    self.overlays[idx].pointer = None;
+                    if loupe_before.is_some() {
+                        self.redraw(idx, qh);
+                    }
+                }
                 PointerEventKind::Enter { serial } => {
                     // Set crosshair cursor when entering the overlay surface.
                     if let Some(ref device) = self.cursor_shape_device {
@@ -2338,6 +2546,12 @@ impl PointerHandler for OverlayState {
                 _ => {}
             }
 
+            if matches!(event.kind, PointerEventKind::Motion { .. })
+                && self.overlays[idx].loupe_label(self.preferences, self.hud_active) != loupe_before
+            {
+                pending_redraw = Some(idx);
+            }
+
             if let Some((before, selecting)) = motion_before {
                 let after = self.frame_key(idx);
                 if after != before {
@@ -2347,6 +2561,8 @@ impl PointerHandler for OverlayState {
                         InputKind::SelectDrag
                     } else if after.toolbar != before.toolbar {
                         InputKind::HudHover
+                    } else if after.loupe != before.loupe {
+                        InputKind::LoupeMotion
                     } else {
                         InputKind::WindowHighlight
                     };
@@ -2500,6 +2716,35 @@ mod tests {
         assert_eq!(frozen_fit((1920, 1080), (0, 0), true), None);
     }
 
+    #[test]
+    fn the_loupe_reads_the_frame_pixel_under_the_pointer() {
+        // A 2× output: each logical pixel is two frame pixels.
+        assert_eq!(
+            frame_pixel((10.5, 20.9), (1440, 900), (2880, 1800)),
+            Some((21, 41))
+        );
+        // A fractional 1.5× output.
+        assert_eq!(
+            frame_pixel((100.0, 10.0), (1440, 900), (2160, 1350)),
+            Some((150, 15))
+        );
+        // The far edges and beyond stay on the frame.
+        assert_eq!(
+            frame_pixel((1440.0, 900.0), (1440, 900), (2880, 1800)),
+            Some((2879, 1799))
+        );
+        assert_eq!(
+            frame_pixel((-3.0, -1.0), (1440, 900), (2880, 1800)),
+            Some((0, 0))
+        );
+        assert_eq!(frame_pixel((1.0, 1.0), (0, 900), (2880, 1800)), None);
+        assert_eq!(frame_pixel((1.0, 1.0), (1440, 900), (0, 0)), None);
+        assert_eq!(
+            frame_size((10, 10, 101, 40), (1440, 900), (2160, 1350)),
+            (152, 60)
+        );
+    }
+
     fn hud_key(mode: CaptureMode) -> FrameKey {
         FrameKey {
             size: (800, 600, 2),
@@ -2511,6 +2756,7 @@ mod tests {
             window_highlight: Some((0, 0, 100, 100)),
             window_target: Some((5, 5)),
             toolbar: Some(None),
+            loupe: None,
         }
     }
 
@@ -2838,9 +3084,10 @@ mod tests {
             highlight,
             target,
             toolbar: None,
+            loupe: None,
         };
         let mut pixels = vec![0xdead_beef; w * h];
-        scene::paint(&mut pixels, &scene, None, scene.screen());
+        scene::paint(&mut pixels, &scene, None, None, scene.screen());
         pixels
     }
 
@@ -3174,6 +3421,7 @@ mod hotpath_profile {
                 height: pixmap.height() as usize,
                 generation: 1,
             }),
+            loupe: None,
         };
         let after = Scene {
             selection: selection_outline(
@@ -3190,7 +3438,7 @@ mod hotpath_profile {
         let pixmap = toolbar.as_ref().map(|(pixmap, _, _)| pixmap);
         for (old, new) in [(None, &before), (Some(&before), &after)] {
             for rect in scene::damage(old, new) {
-                scene::paint(&mut pixels, new, pixmap, rect);
+                scene::paint(&mut pixels, new, pixmap, None, rect);
             }
         }
 
