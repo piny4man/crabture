@@ -79,6 +79,14 @@ struct Cli {
     #[arg(long)]
     menu: bool,
 
+    /// Pick a color from the frozen screen: print it as #rrggbb and copy it
+    #[arg(long)]
+    pick_color: bool,
+
+    /// With --pick-color: only print the color, do not copy it
+    #[arg(long, requires = "pick_color")]
+    no_copy: bool,
+
     /// Internal: daemon mode for clipboard persistence (do not use directly)
     #[arg(long = "__clipboard-daemon", hide = true)]
     clipboard_daemon: Option<PathBuf>,
@@ -94,6 +102,7 @@ enum CliIntent {
     Internal,
     ListMonitors,
     LegacyMenu,
+    PickColor,
     DirectCapture,
     GraphicalDefault,
     Measure,
@@ -264,6 +273,20 @@ fn main() -> Result<()> {
             return run_graphical_screenshot_ui(true);
         }
         CliIntent::LegacyMenu => return run_interactive(&shot_dir, &cli.format),
+        CliIntent::PickColor => {
+            let _profile = profile_scope("crabture::pick");
+            let color = pick_color()?;
+            return finish_pick(
+                &color,
+                !cli.no_copy,
+                &mut std::io::stdout().lock(),
+                |color| {
+                    copy_text_to_clipboard(color)?;
+                    notify("Color copied", color);
+                    Ok(())
+                },
+            );
+        }
         CliIntent::Internal | CliIntent::ListMonitors | CliIntent::DirectCapture => {}
     }
 
@@ -320,6 +343,9 @@ fn cli_intent(cli: &Cli) -> CliIntent {
     }
     if cli.menu {
         return CliIntent::LegacyMenu;
+    }
+    if cli.pick_color {
+        return CliIntent::PickColor;
     }
     if cli.select || cli.region.is_some() || cli.instant || cli.monitor.is_some() {
         return CliIntent::DirectCapture;
@@ -845,6 +871,21 @@ fn after_countdown<T>(delay: u64, countdown: impl FnOnce(u64), capture: impl FnO
     capture()
 }
 
+/// Print a picked color for scripts and, with `copy`, hand it to `copy_to`.
+fn finish_pick(
+    color: &str,
+    copy: bool,
+    out: &mut impl std::io::Write,
+    copy_to: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    writeln!(out, "{color}").context("failed to print the color")?;
+    out.flush().context("failed to print the color")?;
+    if copy {
+        copy_to(color)?;
+    }
+    Ok(())
+}
+
 fn select_area() -> Result<image::RgbaImage> {
     if detect_backend()? == Backend::X11 {
         return select_x11_area();
@@ -872,6 +913,18 @@ fn select_frozen(
     overlay: impl FnOnce(OpenGate, &mut dyn FnMut()) -> Result<overlay::OverlayResult>,
     capture: impl FnOnce(CaptureSignal) -> Result<Vec<OutputSnapshot>> + Send + 'static,
 ) -> Result<image::RgbaImage> {
+    let (snapshots, result) = run_frozen("area selection failed", overlay, capture)?;
+    selection_image(&snapshots, result)
+}
+
+/// Run an overlay over the frozen screen and return the snapshots with what
+/// it ended with.  The overlay starts `capture` once its surfaces exist and
+/// shows the frames it copied; the gate holds its first commit until then.
+fn run_frozen<T>(
+    failed: &'static str,
+    overlay: impl FnOnce(OpenGate, &mut dyn FnMut()) -> Result<T>,
+    capture: impl FnOnce(CaptureSignal) -> Result<Vec<OutputSnapshot>> + Send + 'static,
+) -> Result<(Vec<OutputSnapshot>, T)> {
     let (gate, signal) = OpenGate::new();
     let mut start = Some((signal, capture));
     let mut running = None;
@@ -883,14 +936,51 @@ fn select_frozen(
         }
     });
     let Some(running) = running else {
-        result.context("area selection failed")?;
-        bail!("the selection overlay never started the screen capture");
+        result.context(failed)?;
+        bail!("the overlay never started the screen capture");
     };
     // A failed capture closes the overlay before it shows; report that first.
     let snapshots = running
         .join()
         .map_err(|_| anyhow!("screen capture panicked"))??;
-    selection_image(&snapshots, result.context("area selection failed")?)
+    Ok((snapshots, result.context(failed)?))
+}
+
+/// `--pick-color`: freeze the screen, show only the loupe over it, and
+/// return the color picked under its center.  The frozen screen never has
+/// the pointer drawn in, so it cannot be what gets picked.
+fn pick_color() -> Result<String> {
+    if detect_backend()? == Backend::X11 {
+        let x11 = X11::connect()?;
+        let snapshots = x11.capture_outputs(false)?;
+        let (outcome, _) = x11.run_overlay(
+            Purpose::Pick,
+            load_runtime_appearance(),
+            &snapshots,
+            Vec::new(),
+            false,
+        )?;
+        return match outcome {
+            Outcome::Picked(color) => Ok(color),
+            Outcome::Cancelled | Outcome::Command(_) | Outcome::Selected(_) => {
+                bail!("color pick cancelled")
+            }
+        };
+    }
+    let appearance = load_runtime_appearance();
+    let (_, picked) = run_frozen(
+        "color pick failed",
+        |gate, start| overlay::run_pick_overlay(appearance, gate, start),
+        move |signal| {
+            let mut signal = Some(signal);
+            capture_all_outputs(false, |frozen| {
+                if let Some(signal) = signal.take() {
+                    signal.finish(Some(frozen));
+                }
+            })
+        },
+    )?;
+    picked.ok_or_else(|| anyhow!("color pick cancelled"))
 }
 
 fn select_x11_area() -> Result<image::RgbaImage> {
@@ -905,7 +995,9 @@ fn select_x11_area() -> Result<image::RgbaImage> {
     )?;
     match outcome {
         Outcome::Selected(result) => selection_image(&snapshots, result),
-        Outcome::Cancelled | Outcome::Command(_) => bail!("selection cancelled"),
+        Outcome::Cancelled | Outcome::Command(_) | Outcome::Picked(_) => {
+            bail!("selection cancelled")
+        }
     }
 }
 
@@ -2074,6 +2166,43 @@ mod tests {
 
         let help = Cli::command().render_long_help().to_string();
         assert!(!help.contains("--measure"));
+    }
+
+    #[test]
+    fn pick_color_is_its_own_command() {
+        let cli = Cli::try_parse_from(["crabture", "--pick-color"]).expect("valid cli");
+        assert_eq!(cli_intent(&cli), CliIntent::PickColor);
+        assert!(!cli.no_copy);
+
+        let cli =
+            Cli::try_parse_from(["crabture", "--pick-color", "--no-copy"]).expect("valid cli");
+        assert_eq!(cli_intent(&cli), CliIntent::PickColor);
+        assert!(cli.no_copy);
+
+        // `--no-copy` means nothing on its own.
+        assert!(Cli::try_parse_from(["crabture", "--no-copy"]).is_err());
+
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--pick-color"));
+        assert!(help.contains("--no-copy"));
+    }
+
+    #[test]
+    fn a_picked_color_is_printed_and_copied_unless_told_not_to() {
+        let mut copied = Vec::new();
+        let mut out = Vec::new();
+        finish_pick("#12abef", true, &mut out, |color| {
+            copied.push(color.to_string());
+            Ok(())
+        })
+        .expect("pick finishes");
+        assert_eq!(String::from_utf8(out).unwrap(), "#12abef\n");
+        assert_eq!(copied, ["#12abef"]);
+
+        let mut out = Vec::new();
+        finish_pick("#000000", false, &mut out, |_| panic!("--no-copy copied"))
+            .expect("pick finishes");
+        assert_eq!(String::from_utf8(out).unwrap(), "#000000\n");
     }
 
     #[test]

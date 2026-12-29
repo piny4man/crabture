@@ -342,6 +342,40 @@ pub fn run_selection_overlay(
     gate: OpenGate,
     start_capture: impl FnOnce(),
 ) -> Result<OverlayResult> {
+    let state = run_legacy_overlay(appearance, gate, start_capture, false)?;
+    Ok(if state.cancelled {
+        (None, (0, 0), None)
+    } else {
+        state.selection_result.unwrap_or((None, (0, 0), None))
+    })
+}
+
+/// Run the `--pick-color` overlay over the frozen screen, with only the
+/// loupe on it, and return the color picked, or `None` when cancelled.
+///
+/// `start_capture` and `gate` work as in [`run_selection_overlay`].
+#[hotpath::measure]
+pub fn run_pick_overlay(
+    appearance: Appearance,
+    gate: OpenGate,
+    start_capture: impl FnOnce(),
+) -> Result<Option<String>> {
+    let state = run_legacy_overlay(appearance, gate, start_capture, true)?;
+    Ok(state.picked.filter(|_| !state.cancelled))
+}
+
+/// The selection and pick overlays: what they end with is in the state.
+fn run_legacy_overlay(
+    appearance: Appearance,
+    gate: OpenGate,
+    start_capture: impl FnOnce(),
+    picking: bool,
+) -> Result<OverlayState> {
+    let (surface, namespace) = if picking {
+        ("pick", "crabture-pick")
+    } else {
+        ("select", "crabture-select")
+    };
     let (conn, globals, mut event_queue) = hotpath::measure_block!("select::connect", {
         let conn = Connection::connect_to_env().context("failed to connect to Wayland")?;
         let (globals, event_queue) =
@@ -357,7 +391,7 @@ pub fn run_selection_overlay(
     // Optional: cursor shape protocol (not all compositors support it).
     let cursor_shape_manager = CursorShapeManager::bind(&globals, &qh).ok();
 
-    let perf = PerfState::new(&globals, &qh, "select", false);
+    let perf = PerfState::new(&globals, &qh, surface, false);
     let frozen_globals = FrozenGlobals::bind(&globals, &compositor, &qh);
 
     let mut state = OverlayState {
@@ -383,6 +417,8 @@ pub fn run_selection_overlay(
         appearance,
         hud_result: None,
         selection_result: None,
+        picking,
+        picked: None,
         perf,
         exit: false,
         cancelled: false,
@@ -396,7 +432,7 @@ pub fn run_selection_overlay(
             .roundtrip(&mut state)
             .context("Wayland roundtrip error")?
     );
-    state.create_overlays(&qh, "crabture-select");
+    state.create_overlays(&qh, namespace);
     hotpath::measure_block!(
         "select::configure",
         event_queue
@@ -415,18 +451,10 @@ pub fn run_selection_overlay(
         }
     }
 
-    let result = if state.cancelled {
-        (None, (0, 0), None)
-    } else {
-        state
-            .selection_result
-            .clone()
-            .unwrap_or((None, (0, 0), None))
-    };
     state.teardown(&conn);
     event_queue.roundtrip(&mut state).ok();
 
-    Ok(result)
+    Ok(state)
 }
 
 /// Run the screenshot HUD and return the session command it ended with, and
@@ -483,6 +511,8 @@ pub fn run_screenshot_hud(
         appearance,
         hud_result: None,
         selection_result: None,
+        picking: false,
+        picked: None,
         perf,
         exit: false,
         cancelled: false,
@@ -642,6 +672,12 @@ impl PerfState {
     }
 }
 
+/// The legacy overlay's backdrop: dimmed for `--select`, clear for
+/// `--pick-color`, so the colors seen are the colors picked.
+fn legacy_background(picking: bool, colors: &ColorSet) -> u32 {
+    if picking { CLEAR_PIXEL } else { colors.overlay }
+}
+
 /// A toolbar pixmap together with the inputs it was rendered for, so we can
 /// reuse it across frames and only re-rasterize when something actually
 /// affecting the toolbar changes.
@@ -705,6 +741,8 @@ struct OutputOverlay {
     buffer_scale: i32,
 
     selecting: bool,
+    /// `--pick-color`: a press picks the color, it draws no selection.
+    picking: bool,
     start: Option<(f64, f64)>,
     current: Option<(f64, f64)>,
     selection: Option<(u32, u32, u32, u32)>,
@@ -802,6 +840,10 @@ struct OverlayState {
     /// Result of the legacy `--select` overlay: the completed selection, its
     /// output's surface size, and that output's name.
     selection_result: Option<OverlayResult>,
+    /// `--pick-color`: the legacy overlay picks a color instead of an area.
+    picking: bool,
+    /// The color `--pick-color` ended with.
+    picked: Option<String>,
     perf: Option<PerfState>,
     exit: bool,
     cancelled: bool,
@@ -874,6 +916,7 @@ impl OverlayState {
             surface_h: 0,
             buffer_scale,
             selecting: false,
+            picking: self.picking,
             start: None,
             current: None,
             selection: None,
@@ -929,6 +972,18 @@ impl OverlayState {
     fn active_index(&self) -> Option<usize> {
         let surface = self.active_surface.as_ref()?;
         self.index_for_surface(surface)
+    }
+
+    /// `--pick-color`: end with the color under the active loupe, if it shows.
+    fn pick_color(&mut self) {
+        let preferences = self.preferences;
+        if let Some(color) = self
+            .active_index()
+            .and_then(|idx| self.overlays[idx].loupe_color(preferences, false))
+        {
+            self.picked = Some(color);
+            self.exit = true;
+        }
     }
 
     /// Name of the active output (the monitor the pointer is on).
@@ -1326,7 +1381,7 @@ impl OutputOverlay {
             Scene {
                 width: pw,
                 height: ph,
-                background: appearance.colors.overlay,
+                background: legacy_background(self.picking, &appearance.colors),
                 selection: selection_outline(
                     scaled_point(self.start, scale),
                     scaled_point(self.current, scale),
@@ -2223,6 +2278,18 @@ impl KeyboardHandler for OverlayState {
         _: u32,
         event: KeyEvent,
     ) {
+        if self.picking {
+            // `m` cannot hide the loupe: it is all there is to pick with.
+            match loupe::pick_key(event.keysym) {
+                Some(loupe::PickKey::Pick) => self.pick_color(),
+                Some(loupe::PickKey::Cancel) => {
+                    self.cancelled = true;
+                    self.exit = true;
+                }
+                None => {}
+            }
+            return;
+        }
         if matches!(event.keysym, Keysym::m | Keysym::M) {
             if self.hud_active {
                 self.perf_input(InputKind::Key);
@@ -2446,6 +2513,16 @@ impl PointerHandler for OverlayState {
                         return;
                     }
 
+                    if self.picking {
+                        if button == 0x110 {
+                            self.active_surface = Some(event.surface.clone());
+                            self.pick_color();
+                        } else if button == 0x111 {
+                            self.cancelled = true;
+                            self.exit = true;
+                        }
+                        return;
+                    }
                     if button == 0x110 {
                         self.active_surface = Some(event.surface.clone());
                         let ov = &mut self.overlays[idx];
@@ -3058,6 +3135,13 @@ mod tests {
                 preferences
             )
         );
+    }
+
+    #[test]
+    fn the_color_picker_does_not_dim_the_frozen_screen() {
+        let colors = ColorSet::built_in();
+        assert_eq!(legacy_background(false, &colors), colors.overlay);
+        assert_eq!(legacy_background(true, &colors), CLEAR_PIXEL);
     }
 
     #[test]

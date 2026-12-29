@@ -8,6 +8,7 @@
 
 use crate::appearance::Appearance;
 use crate::render;
+use smithay_client_toolkit::seat::keyboard::Keysym;
 use tiny_skia::Pixmap;
 
 /// Pixels sampled along each side; odd, so one of them is the center.
@@ -250,6 +251,23 @@ fn grid_line(rgb: u32) -> u32 {
     shift((rgb >> 16) & 0xff) << 16 | shift((rgb >> 8) & 0xff) << 8 | shift(rgb & 0xff)
 }
 
+/// What a key does in `--pick-color`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PickKey {
+    /// Take the color under the loupe's center.
+    Pick,
+    Cancel,
+}
+
+/// The `--pick-color` meaning of `keysym`, if it has one.
+pub fn pick_key(keysym: Keysym) -> Option<PickKey> {
+    match keysym {
+        Keysym::Return | Keysym::KP_Enter | Keysym::x | Keysym::X => Some(PickKey::Pick),
+        Keysym::Escape => Some(PickKey::Cancel),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +362,17 @@ mod tests {
         // On the center cell's edge: the marker, not the sampled color.
         let (cx, cy) = (border + HALF * cell, border + HALF * cell + cell / 2);
         assert_ne!(at(cx, cy), pixel(20, 15));
+    }
+
+    #[test]
+    fn enter_and_x_pick_and_escape_cancels() {
+        for key in [Keysym::Return, Keysym::KP_Enter, Keysym::x, Keysym::X] {
+            assert_eq!(pick_key(key), Some(PickKey::Pick), "{key:?}");
+        }
+        assert_eq!(pick_key(Keysym::Escape), Some(PickKey::Cancel));
+        // Nothing else, `m` included: hiding the loupe would leave nothing to pick.
+        for key in [Keysym::m, Keysym::c, Keysym::space] {
+            assert_eq!(pick_key(key), None, "{key:?}");
+        }
     }
 }

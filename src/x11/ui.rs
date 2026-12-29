@@ -31,6 +31,8 @@ pub enum Purpose {
     Hud(GraphicalPreferences),
     /// `--select`: one drag picks an area.
     Select,
+    /// `--pick-color`: one click picks the color under the loupe.
+    Pick,
 }
 
 /// How the overlay ended.
@@ -39,6 +41,8 @@ pub enum Outcome {
     Cancelled,
     Command(SessionCommand),
     Selected(OverlayResult),
+    /// The `#rrggbb` picked with `--pick-color`.
+    Picked(String),
 }
 
 /// The overlay on one monitor.
@@ -194,6 +198,7 @@ impl<'a> Ui<'a> {
         match self.purpose {
             Purpose::Hud(_) => "hud",
             Purpose::Select => "select",
+            Purpose::Pick => "pick",
         }
     }
 
@@ -201,7 +206,7 @@ impl<'a> Ui<'a> {
     pub fn preferences(&self) -> Option<GraphicalPreferences> {
         match self.purpose {
             Purpose::Hud(preferences) => Some(preferences),
-            Purpose::Select => None,
+            Purpose::Select | Purpose::Pick => None,
         }
     }
 
@@ -295,6 +300,9 @@ impl<'a> Ui<'a> {
         if button != LEFT_BUTTON || self.panels.is_empty() {
             return;
         }
+        if matches!(self.purpose, Purpose::Pick) {
+            return self.pick();
+        }
         let idx = self.active;
         let point = self.panels[idx].local(root);
         if let Some((_, command)) = self.button_at(idx, point) {
@@ -377,6 +385,14 @@ impl<'a> Ui<'a> {
     }
 
     pub fn key_pressed(&mut self, keysym: Keysym) {
+        if matches!(self.purpose, Purpose::Pick) {
+            match loupe::pick_key(keysym) {
+                Some(loupe::PickKey::Pick) => self.pick(),
+                Some(loupe::PickKey::Cancel) => self.cancel(),
+                None => {}
+            }
+            return;
+        }
         match keysym {
             Keysym::Escape => return self.cancel(),
             Keysym::m | Keysym::M => {
@@ -478,7 +494,11 @@ impl<'a> Ui<'a> {
         };
         let mode = self.preferences().map_or(CaptureMode::Area, |p| p.mode);
         if mode == CaptureMode::Area {
-            scene.background = colors.overlay;
+            // `--pick-color` leaves the screen undimmed: the colors seen are
+            // the colors picked.
+            if !matches!(self.purpose, Purpose::Pick) {
+                scene.background = colors.overlay;
+            }
             scene.selection = selection_outline(
                 panel.start,
                 panel.current,
@@ -556,6 +576,13 @@ impl<'a> Ui<'a> {
             selection,
             copy_hint: mode.is_some(),
         })
+    }
+
+    /// `--pick-color`: end with the color under the loupe, if it shows.
+    fn pick(&mut self) {
+        if let Some(color) = self.loupe_color() {
+            self.outcome = Some(Outcome::Picked(color));
+        }
     }
 
     /// The color under the active loupe's center, as `#rrggbb`.
@@ -734,6 +761,46 @@ mod tests {
         select.pointer_moved((1300, 200));
         select.key_pressed(Keysym::x);
         assert_eq!(select.outcome(), None);
+    }
+
+    #[test]
+    fn pick_takes_the_color_on_click_x_or_enter() {
+        let left = frame((0, 0), [0; 3]);
+        let right = frame((300, 200), [0x12, 0xab, 0xef]);
+        let picked = Outcome::Picked("#12abef".to_string());
+
+        let mut by_click = ui(Purpose::Pick).with_frames(vec![&left, &right]);
+        by_click.button_pressed(LEFT_BUTTON, (1300, 200));
+        assert_eq!(by_click.outcome(), Some(&picked));
+
+        for key in [Keysym::x, Keysym::Return] {
+            let mut by_key = ui(Purpose::Pick).with_frames(vec![&left, &right]);
+            by_key.pointer_moved((1300, 200));
+            // `m` cannot hide the loupe: it is all there is to pick with.
+            by_key.key_pressed(Keysym::m);
+            let label = by_key.loupe_label(1).expect("the loupe shows");
+            assert!(!label.copy_hint, "the color is printed, not only copied");
+            by_key.key_pressed(key);
+            assert_eq!(by_key.outcome(), Some(&picked), "{key:?}");
+        }
+
+        let mut cancel = ui(Purpose::Pick).with_frames(vec![&left, &right]);
+        cancel.pointer_moved((1300, 200));
+        cancel.key_pressed(Keysym::Escape);
+        assert_eq!(cancel.outcome(), Some(&Outcome::Cancelled));
+
+        // The frozen screen is not dimmed: the colors seen are the colors picked.
+        let mut shown = ui(Purpose::Pick).with_frames(vec![&left, &right]);
+        shown.pointer_moved((1300, 200));
+        let scene = shown.scene(1);
+        assert_eq!(scene.background, CLEAR_PIXEL);
+        assert!(scene.selection.is_none() && scene.toolbar.is_none());
+        assert!(scene.loupe.is_some());
+
+        // A drag selects nothing: the press already picked.
+        let mut drag_ui = ui(Purpose::Pick).with_frames(vec![&left, &right]);
+        drag(&mut drag_ui, (1100, 100), (1300, 250));
+        assert!(matches!(drag_ui.outcome(), Some(Outcome::Picked(_))));
     }
 
     fn drag(ui: &mut Ui, from: (i32, i32), to: (i32, i32)) {
