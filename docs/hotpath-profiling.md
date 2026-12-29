@@ -63,7 +63,7 @@ stderr line per sample, `crabture-perf <metric> <surface> <ms>`, where
 | `window-highlight-input-to-present` | pointer motion that changes the window-mode highlight or crosshair | as above |
 | `hud-hover-input-to-present` | pointer motion onto or off a toolbar button | as above |
 | `hud-press-input-to-present` | a toolbar click that keeps the HUD open (mode, output, location, format) | as above |
-| `key-input-to-present` | a shortcut that keeps the HUD open (`Space`, mode and option keys) | as above |
+| `key-input-to-present` | a shortcut that keeps the HUD open (`Space`, mode and option keys, the selection arrows and typed size) | as above |
 | `<kind>-input-unanswered` | an input no visible change answered | the next input, more than 50 ms later |
 
 Present time comes from `wp_presentation` feedback (stamped when the
@@ -128,8 +128,8 @@ scripts/perf-summary.sh /tmp/ct-perf.log
 Feedback is sampled by hand: Hyprland's `hyprctl dispatch movecursor` warps the
 pointer without sending `wl_pointer.motion` to the overlay, so it produces no
 samples. In one HUD session hover across the toolbar buttons, drag, move, and
-resize area selections, click the mode/option buttons, press `O`, `L`, `P`, and
-`Space`, then move between windows in window mode; close with `Escape`, which
+resize area selections, click the mode/option buttons, press `O`, `L`, `P`, the arrows
+(with `Shift` and `Alt`), type a size such as `640x480`, and `Space`, then move between windows in window mode; close with `Escape`, which
 writes the report and, unlike finishing a selection, saves no capture. For
 `--select`, drag and press `Escape` or right-click before releasing, so
 nothing is saved. Option keys and buttons change the saved preferences, so
@@ -152,7 +152,8 @@ at least 30 samples.
 - Draw: `OutputOverlay::{draw, paint, hud_scene}`, `scene::{damage, paint}`,
   `render::{toolbar_layout, render_toolbar,
   render_button, draw_text, rasterize_icon, blit_argb}`.
-- Selection: `move_selection_rect`, `resize_selection_rect`, and the capture
+- Selection: `move_selection_rect`, `resize_selection_rect`, the keyboard's
+  `selection::{arrow_selection_rect, draw_label}`, and the capture
   crops `selected_area_image`, `selected_window_image`,
   `selected_full_screen_image`.
 

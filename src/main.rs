@@ -25,6 +25,7 @@ mod overlay;
 mod perf;
 mod render;
 mod scene;
+mod selection;
 mod session;
 mod x11;
 

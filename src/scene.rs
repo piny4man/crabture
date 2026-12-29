@@ -223,6 +223,8 @@ pub struct Scene {
     pub target: Option<Crosshair>,
     /// The crosshair guides (`g`), under the toolbar and the loupe.
     pub guides: Option<Guides>,
+    /// The selection's size label, under the toolbar and the loupe.
+    pub label: Option<Sprite>,
     pub toolbar: Option<Sprite>,
     /// The magnifier loupe, drawn over everything else.
     pub loupe: Option<Sprite>,
@@ -260,6 +262,10 @@ pub fn damage(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
         rects.extend(new.target.map(|t| t.bounds(w, h)));
     }
     guide_damage(old.guides, new.guides, w, h, &mut rects);
+    if old.label != new.label {
+        rects.extend(old.label.map(|s| s.bounds(w, h)));
+        rects.extend(new.label.map(|s| s.bounds(w, h)));
+    }
     if old.toolbar != new.toolbar {
         rects.extend(old.toolbar.map(|s| s.bounds(w, h)));
         rects.extend(new.toolbar.map(|s| s.bounds(w, h)));
@@ -327,13 +333,15 @@ fn guide_damage(
 }
 
 /// Repaint `scene` inside `clip`: the background, then the outlines, the
-/// crosshair, the guides, the toolbar and the loupe, exactly as a full repaint would draw
-/// them there.  `toolbar` and `loupe` are the pixmaps of those sprites.
+/// crosshair, the guides, the size label, the toolbar and the loupe, exactly as
+/// a full repaint would draw them there.  `toolbar`, `label` and `loupe` are
+/// the pixmaps of those sprites.
 #[hotpath::measure]
 pub fn paint(
     pixels: &mut [u32],
     scene: &Scene,
     toolbar: Option<&Pixmap>,
+    label: Option<&Pixmap>,
     loupe: Option<&Pixmap>,
     clip: Rect,
 ) {
@@ -358,6 +366,9 @@ pub fn paint(
         for line in guides.lines(w, h) {
             fill(pixels, w, line.intersect(&clip), guides.color);
         }
+    }
+    if let (Some(sprite), Some(pixmap)) = (scene.label, label) {
+        render::blit_argb(pixels, w, h, pixmap, sprite.ox, sprite.oy, clip);
     }
     if let (Some(sprite), Some(pixmap)) = (scene.toolbar, toolbar) {
         render::blit_argb(pixels, w, h, pixmap, sprite.ox, sprite.oy, clip);
@@ -394,6 +405,7 @@ mod tests {
             highlight: None,
             target: None,
             guides: None,
+            label: None,
             toolbar: None,
             loupe: None,
         }
@@ -478,10 +490,12 @@ mod tests {
         let mut pixels = vec![0xdead_beef; W * H];
         let pixmap = scene.toolbar.map(|s| pixmap(s.generation));
         let loupe = scene.loupe.map(loupe_pixmap);
+        let label = scene.label.map(loupe_pixmap);
         paint(
             &mut pixels,
             scene,
             pixmap.as_ref(),
+            label.as_ref(),
             loupe.as_ref(),
             scene.screen(),
         );
@@ -491,8 +505,16 @@ mod tests {
     fn update(pixels: &mut [u32], old: Option<&Scene>, new: &Scene) {
         let pixmap = new.toolbar.map(|s| pixmap(s.generation));
         let loupe = new.loupe.map(loupe_pixmap);
+        let label = new.label.map(loupe_pixmap);
         for rect in damage(old, new) {
-            paint(pixels, new, pixmap.as_ref(), loupe.as_ref(), rect);
+            paint(
+                pixels,
+                new,
+                pixmap.as_ref(),
+                label.as_ref(),
+                loupe.as_ref(),
+                rect,
+            );
         }
     }
 
@@ -584,6 +606,23 @@ mod tests {
                 guides: guides(Some(110), Some(90)),
                 toolbar: toolbar(90, 1),
                 loupe: loupe(110, 90, 2),
+                ..base()
+            },
+            Scene {
+                selection: selection(10, 10, 100, 80),
+                label: label(10, 86, 1),
+                ..base()
+            },
+            Scene {
+                selection: selection(14, 8, 104, 78),
+                label: label(14, 84, 1),
+                toolbar: toolbar(90, 1),
+                ..base()
+            },
+            Scene {
+                selection: selection(14, 8, 104, 78),
+                label: label(14, 84, 2),
+                loupe: loupe(30, 90, 1),
                 ..base()
             },
             Scene {
@@ -699,6 +738,30 @@ mod tests {
         assert!(damage.contains(&Rect::new(100, 80, 140, 130)), "{damage:?}");
         assert!(damage.contains(&Rect::new(110, 90, 150, 140)), "{damage:?}");
         assert_eq!(damage.len(), 2);
+    }
+
+    fn label(ox: i32, oy: i32, generation: u64) -> Option<Sprite> {
+        Some(Sprite {
+            ox,
+            oy,
+            width: 50,
+            height: 20,
+            generation,
+        })
+    }
+
+    #[test]
+    fn a_new_size_label_repaints_only_the_label() {
+        let old = Scene {
+            selection: selection(10, 10, 100, 80),
+            label: label(10, 86, 1),
+            ..base()
+        };
+        let new = Scene {
+            label: label(10, 86, 2),
+            ..old
+        };
+        assert_eq!(damage(Some(&old), &new), vec![Rect::new(10, 86, 60, 106)]);
     }
 
     #[test]

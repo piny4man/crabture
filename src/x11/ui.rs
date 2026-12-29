@@ -16,6 +16,7 @@ use crate::overlay::{
 };
 use crate::render;
 use crate::scene::{Guides, Outline, Scene, Sprite};
+use crate::selection::{self, KeyEffect, KeyModifiers, SizeEntry};
 use crate::session::{CaptureMode, GraphicalPreferences, SessionCommand};
 use image::RgbaImage;
 use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -97,6 +98,13 @@ struct Toolbar {
     sprite: Sprite,
 }
 
+/// The size label as last drawn, with its text.
+struct SizeLabel {
+    text: String,
+    pixmap: Pixmap,
+    generation: u64,
+}
+
 /// The loupe as last drawn, with what it shows.
 struct Loupe {
     label: loupe::Label,
@@ -126,6 +134,12 @@ pub struct Ui<'a> {
     show_loupe: bool,
     loupe: Option<Loupe>,
     loupe_generation: u64,
+    /// The modifiers held, read by the arrow keys.
+    modifiers: KeyModifiers,
+    /// The exact size being typed.
+    size_entry: SizeEntry,
+    label: Option<SizeLabel>,
+    label_generation: u64,
 }
 
 impl<'a> Ui<'a> {
@@ -170,6 +184,10 @@ impl<'a> Ui<'a> {
             show_loupe: true,
             loupe: None,
             loupe_generation: 0,
+            modifiers: KeyModifiers::default(),
+            size_entry: SizeEntry::default(),
+            label: None,
+            label_generation: 0,
         };
         ui.pointer_moved(pointer);
         ui
@@ -384,6 +402,52 @@ impl<'a> Ui<'a> {
         self.pointer_moved(root);
     }
 
+    /// The modifiers held for the next key press.
+    pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.modifiers = modifiers;
+    }
+
+    /// The monitor the selection keys act on: the one with the selection,
+    /// else the one under the pointer.
+    fn keyed_panel(&self) -> usize {
+        self.panels
+            .iter()
+            .position(|p| p.selection.is_some())
+            .unwrap_or(self.active)
+    }
+
+    /// Arrows and a typed size, in area mode of the HUD.  `true` when the key
+    /// was theirs.
+    fn selection_key(&mut self, keysym: Keysym) -> bool {
+        if self
+            .preferences()
+            .is_none_or(|p| p.mode != CaptureMode::Area)
+        {
+            return false;
+        }
+        let idx = self.keyed_panel();
+        let Some(panel) = self.panels.get_mut(idx) else {
+            return false;
+        };
+        if panel.area_drag.is_some() {
+            return false;
+        }
+        match selection::selection_key(
+            &mut self.size_entry,
+            keysym,
+            self.modifiers,
+            panel.selection,
+            panel.size,
+        ) {
+            KeyEffect::Unhandled => false,
+            KeyEffect::Typed => true,
+            KeyEffect::Select(rect) => {
+                panel.selection = Some(rect);
+                true
+            }
+        }
+    }
+
     pub fn key_pressed(&mut self, keysym: Keysym) {
         if matches!(self.purpose, Purpose::Pick) {
             match loupe::pick_key(keysym) {
@@ -391,6 +455,9 @@ impl<'a> Ui<'a> {
                 Some(loupe::PickKey::Cancel) => self.cancel(),
                 None => {}
             }
+            return;
+        }
+        if self.selection_key(keysym) {
             return;
         }
         match keysym {
@@ -491,6 +558,7 @@ impl<'a> Ui<'a> {
             highlight: None,
             target: None,
             guides: None,
+            label: None,
             toolbar: None,
             loupe: None,
         };
@@ -550,8 +618,59 @@ impl<'a> Ui<'a> {
         if idx == self.active {
             scene.toolbar = self.render_toolbar();
         }
+        scene.label = self.render_label(idx);
         scene.loupe = self.render_loupe(idx);
         scene
+    }
+
+    /// The size label on monitor `idx`: by its drawn selection, showing the
+    /// size being typed or else the live size.
+    fn render_label(&mut self, idx: usize) -> Option<Sprite> {
+        if self
+            .preferences()
+            .is_some_and(|p| p.mode != CaptureMode::Area)
+            || matches!(self.purpose, Purpose::Pick)
+        {
+            return None;
+        }
+        let typing = (self.size_entry.is_active() && idx == self.keyed_panel())
+            .then(|| self.size_entry.text());
+        let panel = &self.panels[idx];
+        let rect = drawn_selection_rect(panel.start, panel.current, panel.selection);
+        let text = selection::label_text(typing, rect)?;
+        let scale = self.scale as f64;
+        if self.label.as_ref().is_none_or(|l| l.text != text) {
+            self.label_generation += 1;
+            self.label = Some(SizeLabel {
+                pixmap: selection::draw_label(&text, scale, &self.appearance),
+                text,
+                generation: self.label_generation,
+            });
+        }
+        let label = self.label.as_ref()?;
+        let size = (
+            label.pixmap.width() as usize,
+            label.pixmap.height() as usize,
+        );
+        let panel = &self.panels[idx];
+        let anchor = rect.unwrap_or_else(|| {
+            let (x, y) = panel.local(self.pointer);
+            (x.max(0) as u32, y.max(0) as u32, 0, 0)
+        });
+        let screen = (panel.size.0 as usize, panel.size.1 as usize);
+        let (ox, oy) = selection::place_label(anchor, size, screen, scale);
+        Some(Sprite {
+            ox,
+            oy,
+            width: size.0,
+            height: size.1,
+            generation: label.generation,
+        })
+    }
+
+    /// The pixmap of the size label in the last [`Ui::scene`] that had one.
+    pub fn label_pixmap(&self) -> Option<&Pixmap> {
+        self.label.as_ref().map(|l| &l.pixmap)
     }
 
     /// What the loupe on monitor `idx` shows, or `None` while it is hidden:
@@ -1022,5 +1141,135 @@ mod tests {
         let (x, y, w, h) = cancel.rect;
         ui.button_pressed(LEFT_BUTTON, ((2.0 * x + w) as i32, (2.0 * y + h) as i32));
         assert_eq!(ui.outcome(), Some(&Outcome::Cancelled));
+    }
+
+    fn selection_on(ui: &Ui, idx: usize) -> Option<SelectionRect> {
+        ui.panels[idx].selection
+    }
+
+    #[test]
+    fn arrows_nudge_the_selection_and_shift_steps_ten() {
+        let mut ui = ui_area();
+        drag(&mut ui, (100, 100), (300, 250));
+        ui.key_pressed(Keysym::Right);
+        ui.key_pressed(Keysym::Down);
+        assert_eq!(selection_on(&ui, 0), Some((101, 101, 200, 150)));
+        ui.set_modifiers(KeyModifiers {
+            shift: true,
+            alt: false,
+        });
+        ui.key_pressed(Keysym::Left);
+        assert_eq!(selection_on(&ui, 0), Some((91, 101, 200, 150)));
+        assert_eq!(ui.outcome(), None);
+    }
+
+    #[test]
+    fn alt_arrows_resize_from_the_bottom_right_corner() {
+        let mut ui = ui_area();
+        drag(&mut ui, (100, 100), (300, 250));
+        ui.set_modifiers(KeyModifiers {
+            shift: false,
+            alt: true,
+        });
+        ui.key_pressed(Keysym::Right);
+        ui.key_pressed(Keysym::Up);
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 201, 149)));
+    }
+
+    #[test]
+    fn arrows_move_a_selection_left_on_another_monitor() {
+        let mut ui = ui_area();
+        drag(&mut ui, (1100, 100), (1300, 250));
+        ui.pointer_moved((500, 500));
+        ui.key_pressed(Keysym::Right);
+        assert_eq!(selection_on(&ui, 1), Some((101, 100, 200, 150)));
+        assert_eq!(selection_on(&ui, 0), None);
+    }
+
+    #[test]
+    fn typing_a_size_resizes_the_selection_and_enter_then_captures() {
+        let mut ui = ui_area();
+        drag(&mut ui, (100, 100), (300, 250));
+        for key in [Keysym::_6, Keysym::_4, Keysym::_0, Keysym::x, Keysym::_4] {
+            ui.key_pressed(key);
+        }
+        // While typing, x does not copy a color and the label shows the text.
+        assert_eq!(ui.outcome(), None);
+        assert!(ui.scene(0).label.is_some());
+        ui.key_pressed(Keysym::_8);
+        ui.key_pressed(Keysym::_0);
+        ui.key_pressed(Keysym::Return);
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 640, 480)));
+        assert_eq!(ui.outcome(), None);
+        ui.key_pressed(Keysym::Return);
+        assert!(matches!(
+            ui.outcome(),
+            Some(Outcome::Command(SessionCommand::CaptureArea(..)))
+        ));
+    }
+
+    #[test]
+    fn a_typed_size_without_a_selection_is_centered_on_the_active_monitor() {
+        let mut ui = ui_area();
+        ui.pointer_moved((1500, 400));
+        for key in [
+            Keysym::_2,
+            Keysym::_0,
+            Keysym::_0,
+            Keysym::x,
+            Keysym::_1,
+            Keysym::_0,
+            Keysym::_0,
+        ] {
+            ui.key_pressed(key);
+        }
+        ui.key_pressed(Keysym::KP_Enter);
+        assert_eq!(selection_on(&ui, 1), Some((400, 350, 200, 100)));
+    }
+
+    #[test]
+    fn escape_cancels_only_the_typing() {
+        let mut ui = ui_area();
+        drag(&mut ui, (100, 100), (300, 250));
+        ui.key_pressed(Keysym::_5);
+        ui.key_pressed(Keysym::Escape);
+        assert_eq!(ui.outcome(), None);
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 200, 150)));
+        ui.key_pressed(Keysym::Escape);
+        assert_eq!(ui.outcome(), Some(&Outcome::Cancelled));
+    }
+
+    #[test]
+    fn the_size_label_shows_by_a_drawn_selection() {
+        let mut ui = ui_area();
+        assert_eq!(ui.scene(0).label, None);
+        drag(&mut ui, (100, 100), (300, 250));
+        let label = ui.scene(0).label.expect("a size label");
+        assert!(ui.label_pixmap().is_some());
+        // Below the selection, a gap away.
+        assert_eq!((label.ox, label.oy), (100, 256));
+        assert_eq!(ui.scene(1).label, None);
+        // A new size draws a new label.
+        ui.key_pressed(Keysym::Right);
+        ui.set_modifiers(KeyModifiers {
+            shift: false,
+            alt: true,
+        });
+        ui.key_pressed(Keysym::Right);
+        assert_ne!(
+            ui.scene(0).label.map(|l| l.generation),
+            Some(label.generation)
+        );
+    }
+
+    #[test]
+    fn select_shows_the_label_but_ignores_selection_keys() {
+        let mut ui = ui(Purpose::Select);
+        ui.button_pressed(LEFT_BUTTON, (100, 100));
+        ui.pointer_moved((300, 250));
+        assert!(ui.scene(0).label.is_some());
+        ui.key_pressed(Keysym::_5);
+        ui.key_pressed(Keysym::Right);
+        assert_eq!(ui.outcome(), None);
     }
 }

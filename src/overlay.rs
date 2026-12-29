@@ -18,6 +18,7 @@ use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
 use crate::scene::{self, Crosshair, Guides, Outline, Rect, Scene, Sprite};
+use crate::selection::{self, KeyEffect, KeyModifiers, SizeEntry};
 use crate::session::{
     AreaSelection, CaptureMode, FullScreenSelection, GraphicalPreferences, SessionCommand,
     WindowSelection,
@@ -115,7 +116,7 @@ pub(crate) enum AreaDrag {
     },
 }
 
-const MIN_SELECTION_SIZE: u32 = 8;
+pub(crate) const MIN_SELECTION_SIZE: u32 = 8;
 const HANDLE_HIT_SIZE: i32 = 10;
 
 pub(crate) fn clamp_selection_rect(rect: SelectionRect, surface_size: (u32, u32)) -> SelectionRect {
@@ -421,6 +422,8 @@ fn run_legacy_overlay(
         picking,
         picked: None,
         perf,
+        modifiers: KeyModifiers::default(),
+        size_entry: SizeEntry::default(),
         exit: false,
         cancelled: false,
     };
@@ -515,6 +518,8 @@ pub fn run_screenshot_hud(
         picking: false,
         picked: None,
         perf,
+        modifiers: KeyModifiers::default(),
+        size_entry: SizeEntry::default(),
         exit: false,
         cancelled: false,
     };
@@ -707,6 +712,14 @@ struct LoupeCache {
     generation: u64,
 }
 
+/// The size label as last drawn.
+struct LabelCache {
+    text: String,
+    scale: usize,
+    pixmap: tiny_skia::Pixmap,
+    generation: u64,
+}
+
 /// A persistent wl_shm buffer and the frame it currently shows.
 struct FrameBuffer {
     buffer: Buffer,
@@ -744,6 +757,14 @@ struct OutputOverlay {
     selecting: bool,
     /// `--pick-color`: a press picks the color, it draws no selection.
     picking: bool,
+    /// The physical grid `start`, `current`, `selection` and `area_drag` are
+    /// in: see [`selection_grid`].  Steps of the arrow keys are its pixels.
+    grid: (u32, u32),
+    /// The size being typed, shown in the label while it is on this output.
+    typing: Option<SizeEntry>,
+    label_cache: Option<LabelCache>,
+    /// Bumped whenever the size label is drawn again.
+    label_generation: u64,
     start: Option<(f64, f64)>,
     current: Option<(f64, f64)>,
     selection: Option<(u32, u32, u32, u32)>,
@@ -848,6 +869,10 @@ struct OverlayState {
     /// The color `--pick-color` ended with.
     picked: Option<String>,
     perf: Option<PerfState>,
+    /// The modifiers held, read by the arrow keys.
+    modifiers: KeyModifiers,
+    /// The exact size being typed for the selection.
+    size_entry: SizeEntry,
     exit: bool,
     cancelled: bool,
 }
@@ -920,6 +945,10 @@ impl OverlayState {
             buffer_scale,
             selecting: false,
             picking: self.picking,
+            grid: (0, 0),
+            typing: None,
+            label_cache: None,
+            label_generation: 0,
             start: None,
             current: None,
             selection: None,
@@ -976,6 +1005,53 @@ impl OverlayState {
     fn active_index(&self) -> Option<usize> {
         let surface = self.active_surface.as_ref()?;
         self.index_for_surface(surface)
+    }
+
+    /// The overlay the selection keys act on: the one with a selection, else
+    /// the one under the pointer.
+    fn keyed_index(&self) -> Option<usize> {
+        self.overlays
+            .iter()
+            .position(|ov| ov.selection.is_some())
+            .or_else(|| self.active_index())
+    }
+
+    /// Arrows, Shift/Alt+arrows and a typed `WxH` act on the Area selection.
+    /// Returns whether the key was taken.
+    fn selection_key(&mut self, keysym: Keysym) -> bool {
+        if self.preferences.mode != CaptureMode::Area {
+            return false;
+        }
+        let Some(idx) = self.keyed_index() else {
+            return false;
+        };
+        if self.overlays[idx].selecting {
+            return false;
+        }
+        let modifiers = self.modifiers;
+        let ov = &mut self.overlays[idx];
+        let effect = selection::selection_key(
+            &mut self.size_entry,
+            keysym,
+            modifiers,
+            ov.selection,
+            ov.grid,
+        );
+        match effect {
+            KeyEffect::Unhandled => return false,
+            KeyEffect::Typed => {}
+            KeyEffect::Select(rect) => {
+                ov.selection = Some(rect);
+                ov.start = None;
+                ov.current = None;
+            }
+        }
+        let typing = self.size_entry.is_active().then_some(self.size_entry);
+        for (other, ov) in self.overlays.iter_mut().enumerate() {
+            ov.typing = if other == idx { typing } else { None };
+        }
+        self.perf_input(InputKind::Key);
+        true
     }
 
     /// `--pick-color`: end with the color under the active loupe, if it shows.
@@ -1173,7 +1249,11 @@ impl OverlayState {
             self.preferences,
             ov.selection,
             ov.window_target,
-            (ov.surface_w, ov.surface_h),
+            if self.preferences.mode == CaptureMode::Area {
+                ov.grid
+            } else {
+                (ov.surface_w, ov.surface_h)
+            },
             ov.output_name.clone(),
         )
     }
@@ -1227,6 +1307,109 @@ impl OutputOverlay {
         }
     }
 
+    /// Follow the selection grid to the frozen frame once it arrives, or to a
+    /// new buffer size, rescaling what is already selected.
+    fn sync_grid(&mut self) {
+        let grid = selection_grid(
+            self.pixels.as_ref().map(|p| (p.width, p.height)),
+            (self.surface_w, self.surface_h),
+            self.buffer_scale,
+        );
+        let old = self.grid;
+        if grid == old {
+            return;
+        }
+        self.grid = grid;
+        if old.0 == 0 || old.1 == 0 {
+            return;
+        }
+        let point = |p: Option<(f64, f64)>| p.map(|p| selection::map_point(p, old, grid));
+        self.start = point(self.start);
+        self.current = point(self.current);
+        self.selection = self.selection.map(|r| selection::map_rect(r, old, grid));
+        self.area_drag = match self.area_drag {
+            Some(AreaDrag::Moving {
+                original,
+                pointer_start,
+            }) => {
+                let (x, y) = selection::map_point(
+                    (f64::from(pointer_start.0), f64::from(pointer_start.1)),
+                    old,
+                    grid,
+                );
+                Some(AreaDrag::Moving {
+                    original: selection::map_rect(original, old, grid),
+                    pointer_start: (x.round() as i32, y.round() as i32),
+                })
+            }
+            Some(AreaDrag::Resizing { original, handle }) => Some(AreaDrag::Resizing {
+                original: selection::map_rect(original, old, grid),
+                handle,
+            }),
+            drag => drag,
+        };
+    }
+
+    /// A surface-local logical point on the selection grid.
+    fn grid_point(&self, point: (f64, f64)) -> (f64, f64) {
+        selection::map_point(point, (self.surface_w, self.surface_h), self.grid)
+    }
+
+    /// The selection as drawn, in buffer pixels.
+    fn buffer_selection(&self) -> Option<SelectionRect> {
+        let s = self.buffer_scale.max(1) as u32;
+        let buffer = (self.surface_w * s, self.surface_h * s);
+        drawn_selection_rect(self.start, self.current, self.selection)
+            .map(|rect| selection::map_rect(rect, self.grid, buffer))
+    }
+
+    /// The resize handle of the selection under a logical `point`.  Handles
+    /// are hit in logical pixels, so they are as easy to grab at any scale.
+    fn handle_at(&self, rect: SelectionRect, point: (f64, f64)) -> Option<ResizeHandle> {
+        let logical = selection::map_rect(rect, self.grid, (self.surface_w, self.surface_h));
+        hit_resize_handle(logical, (point.0.round() as i32, point.1.round() as i32))
+    }
+
+    /// The size label by the drawn selection, in buffer pixels, drawn again
+    /// only when its text or scale changed.
+    fn label_sprite(&mut self, appearance: &Appearance, screen: (usize, usize)) -> Option<Sprite> {
+        let rect = drawn_selection_rect(self.start, self.current, self.selection);
+        let text = selection::label_text(self.typing.as_ref().map(SizeEntry::text), rect)?;
+        let scale = self.buffer_scale.max(1) as usize;
+        let hit = self
+            .label_cache
+            .as_ref()
+            .is_some_and(|c| c.text == text && c.scale == scale);
+        if !hit {
+            let pixmap = selection::draw_label(&text, scale as f64, appearance);
+            self.label_generation += 1;
+            self.label_cache = Some(LabelCache {
+                text,
+                scale,
+                pixmap,
+                generation: self.label_generation,
+            });
+        }
+        let cache = self.label_cache.as_ref()?;
+        let size = (
+            cache.pixmap.width() as usize,
+            cache.pixmap.height() as usize,
+        );
+        let anchor = self.buffer_selection().unwrap_or_else(|| {
+            let (lx, ly) = self.pointer.unwrap_or_default();
+            let s = scale as f64;
+            ((lx * s).max(0.0) as u32, (ly * s).max(0.0) as u32, 0, 0)
+        });
+        let (ox, oy) = selection::place_label(anchor, size, screen, scale as f64);
+        Some(Sprite {
+            ox,
+            oy,
+            width: size.0,
+            height: size.1,
+            generation: cache.generation,
+        })
+    }
+
     /// The crosshair guides this overlay draws now, if any.
     fn guides(
         &self,
@@ -1252,15 +1435,11 @@ impl OutputOverlay {
         is_active: bool,
     ) -> FrameKey {
         let scale = self.buffer_scale.max(1);
-        let s = scale as usize;
         FrameKey {
             size: (self.surface_w, self.surface_h, scale),
             hud: hud_active.then_some(preferences),
-            selection: drawn_selection_rect(
-                scaled_point(self.start, s),
-                scaled_point(self.current, s),
-                scaled_rect(self.selection, s),
-            ),
+            selection: self.buffer_selection(),
+            typing: self.typing,
             window_highlight: self.highlighted_window,
             window_target: self.window_target,
             toolbar: (hud_active && is_active).then_some(self.hovered_button),
@@ -1300,7 +1479,7 @@ impl OutputOverlay {
         let at = frame_pixel((lx, ly), surface, frame)?;
         let selection = drawn_selection_rect(self.start, self.current, self.selection)
             .filter(|&(_, _, w, h)| w > 0 && h > 0)
-            .map(|rect| frame_size(rect, surface, frame));
+            .map(|rect| frame_size(rect, self.grid, frame));
         Some(loupe::Label {
             at,
             selection,
@@ -1409,9 +1588,9 @@ impl OutputOverlay {
                 height: ph,
                 background: legacy_background(self.picking, &appearance.colors),
                 selection: selection_outline(
-                    scaled_point(self.start, scale),
-                    scaled_point(self.current, scale),
-                    scaled_rect(self.selection, scale),
+                    None,
+                    None,
+                    self.buffer_selection(),
                     pw,
                     ph,
                     scale,
@@ -1420,10 +1599,14 @@ impl OutputOverlay {
                 highlight: None,
                 target: None,
                 guides: None,
+                label: None,
                 toolbar: None,
                 loupe: None,
             }
         };
+        if !self.picking && (!hud_active || preferences.mode == CaptureMode::Area) {
+            scene.label = self.label_sprite(appearance, (pw, ph));
+        }
         scene.loupe = self
             .loupe_label(preferences, hud_active)
             .and_then(|label| self.loupe_sprite(label, scale, appearance, (pw, ph)));
@@ -1443,13 +1626,18 @@ impl OutputOverlay {
             .as_ref()
             .filter(|_| scene.toolbar.is_some())
             .map(|c| &c.pixmap);
+        let label = self
+            .label_cache
+            .as_ref()
+            .filter(|_| scene.label.is_some())
+            .map(|c| &c.pixmap);
         let loupe = self
             .loupe_cache
             .as_ref()
             .filter(|_| scene.loupe.is_some())
             .map(|c| &c.pixmap);
         for rect in scene::damage(frame.scene.as_ref(), &scene) {
-            scene::paint(pixels, &scene, toolbar, loupe, rect);
+            scene::paint(pixels, &scene, toolbar, label, loupe, rect);
         }
         frame.scene = Some(scene);
         Some((slot, scene))
@@ -1480,7 +1668,8 @@ impl OutputOverlay {
             return;
         };
 
-        let surface = self.layer.wl_surface();
+        let surface = self.layer.wl_surface().clone();
+        let surface = &surface;
         // The frozen frame's subsurface goes under the first frame shown; its
         // buffer follows once that frame is out (see `FrozenLayer::reveal`).
         if let (Some(globals), Some(name)) = (frozen, &self.output_name)
@@ -1490,6 +1679,7 @@ impl OutputOverlay {
         {
             // The loupe reads the frame this frame was painted without.
             self.pixels = frame.try_clone();
+            self.sync_grid();
             if self.pixels.is_some() && self.pointer.is_some() {
                 self.dirty = true;
             }
@@ -1617,15 +1807,16 @@ impl OutputOverlay {
             highlight: None,
             target: None,
             guides: None,
+            label: None,
             toolbar: None,
             loupe: None,
         };
         if preferences.mode == CaptureMode::Area {
             scene.background = colors.overlay;
             scene.selection = selection_outline(
-                scaled_point(self.start, scale),
-                scaled_point(self.current, scale),
-                scaled_rect(self.selection, scale),
+                None,
+                None,
+                self.buffer_selection(),
                 pw,
                 ph,
                 scale,
@@ -1873,6 +2064,8 @@ struct FrameKey {
     hud: Option<GraphicalPreferences>,
     /// The selection rectangle as drawn, in physical pixels.
     selection: Option<SelectionRect>,
+    /// The size being typed into the label.
+    typing: Option<SizeEntry>,
     window_highlight: Option<(i32, i32, u32, u32)>,
     window_target: Option<(u32, u32)>,
     /// `Some(hovered button)` when this output composites the toolbar.
@@ -1895,6 +2088,7 @@ impl FrameKey {
             selection: self
                 .selection
                 .filter(|&(_, _, w, h)| draws_selection && w > 0 && h > 0),
+            typing: self.typing.filter(|_| draws_selection),
             window_highlight,
             // The crosshair is drawn only when no window is highlighted.
             window_target: self
@@ -1964,6 +2158,18 @@ fn frame_pixel(
     Some((axis(pointer.0, lw, fw), axis(pointer.1, lh, fh)))
 }
 
+/// The grid an output's selection lives on, in physical pixels: its frozen
+/// frame, which is what the capture crops, else its buffer.
+fn selection_grid(frame: Option<(u32, u32)>, surface: (u32, u32), scale: i32) -> (u32, u32) {
+    match frame {
+        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        _ => {
+            let s = scale.max(1) as u32;
+            (surface.0 * s, surface.1 * s)
+        }
+    }
+}
+
 /// A logical selection's size in frame pixels (see [`frame_pixel`]).
 fn frame_size(rect: SelectionRect, surface: (u32, u32), frame: (u32, u32)) -> (usize, usize) {
     let (_, _, w, h) = rect;
@@ -1975,17 +2181,6 @@ fn frame_size(rect: SelectionRect, surface: (u32, u32), frame: (u32, u32)) -> (u
         }
     };
     (axis(w, surface.0, frame.0), axis(h, surface.1, frame.1))
-}
-
-/// Scale an optional logical point into physical pixel coordinates.
-fn scaled_point(point: Option<(f64, f64)>, scale: usize) -> Option<(f64, f64)> {
-    point.map(|(x, y)| (x * scale as f64, y * scale as f64))
-}
-
-/// Scale an optional logical selection rect into physical pixel coordinates.
-fn scaled_rect(rect: Option<SelectionRect>, scale: usize) -> Option<SelectionRect> {
-    let s = scale as u32;
-    rect.map(|(x, y, w, h)| (x * s, y * s, w * s, h * s))
 }
 
 /// The area selection as drawn into a `w`×`h` buffer: a cleared interior with
@@ -2095,6 +2290,7 @@ impl CompositorHandler for OverlayState {
             && scale != self.overlays[idx].buffer_scale
         {
             self.overlays[idx].buffer_scale = scale;
+            self.overlays[idx].sync_grid();
             // Reallocate the buffer at the new physical resolution and redraw.
             self.redraw(idx, qh);
         }
@@ -2153,6 +2349,7 @@ impl CompositorHandler for OverlayState {
             let scale = info.scale_factor.max(1);
             if scale != self.overlays[idx].buffer_scale {
                 self.overlays[idx].buffer_scale = scale;
+                self.overlays[idx].sync_grid();
                 self.redraw(idx, qh);
             }
         }
@@ -2225,6 +2422,7 @@ impl LayerShellHandler for OverlayState {
             if configure.new_size.1 > 0 {
                 ov.surface_h = configure.new_size.1;
             }
+            ov.sync_grid();
 
             // Allocate pool now that we know the surface size.  Size it for the
             // physical-resolution buffer (logical × scale, squared).
@@ -2365,6 +2563,10 @@ impl KeyboardHandler for OverlayState {
             }
             return;
         }
+        if self.selection_key(event.keysym) {
+            self.redraw_all(qh);
+            return;
+        }
 
         match event.keysym {
             Keysym::Escape => {
@@ -2388,7 +2590,9 @@ impl KeyboardHandler for OverlayState {
             Keysym::space if self.preferences.mode == CaptureMode::Area => {
                 self.perf_input(InputKind::Key);
                 self.preferences.mode = CaptureMode::Window;
+                self.size_entry.clear();
                 for ov in &mut self.overlays {
+                    ov.typing = None;
                     ov.selection = None;
                     ov.start = None;
                     ov.current = None;
@@ -2412,11 +2616,16 @@ impl KeyboardHandler for OverlayState {
     fn repeat_key(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: u32,
-        _event: KeyEvent,
+        event: KeyEvent,
     ) {
+        // Only the arrows repeat: they nudge the selection.
+        if self.hud_active && selection::is_arrow(event.keysym) && self.selection_key(event.keysym)
+        {
+            self.redraw_all(qh);
+        }
     }
 
     fn release_key(
@@ -2435,10 +2644,14 @@ impl KeyboardHandler for OverlayState {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
         _layout: u32,
     ) {
+        self.modifiers = KeyModifiers {
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+        };
     }
 }
 
@@ -2531,11 +2744,12 @@ impl PointerHandler for OverlayState {
                                 return;
                             }
                             if mode == CaptureMode::Area {
-                                let point = (lx.round() as i32, ly.round() as i32);
                                 {
                                     let ov = &mut self.overlays[idx];
+                                    let (gx, gy) = ov.grid_point((lx, ly));
+                                    let point = (gx.round() as i32, gy.round() as i32);
                                     ov.area_drag = if let Some(rect) = ov.selection {
-                                        if let Some(handle) = hit_resize_handle(rect, point) {
+                                        if let Some(handle) = ov.handle_at(rect, (lx, ly)) {
                                             Some(AreaDrag::Resizing {
                                                 original: rect,
                                                 handle,
@@ -2547,13 +2761,13 @@ impl PointerHandler for OverlayState {
                                             })
                                         } else {
                                             ov.selection = None;
-                                            ov.start = Some((lx, ly));
-                                            ov.current = Some((lx, ly));
+                                            ov.start = Some((gx, gy));
+                                            ov.current = Some((gx, gy));
                                             Some(AreaDrag::Drawing)
                                         }
                                     } else {
-                                        ov.start = Some((lx, ly));
-                                        ov.current = Some((lx, ly));
+                                        ov.start = Some((gx, gy));
+                                        ov.current = Some((gx, gy));
                                         Some(AreaDrag::Drawing)
                                     };
                                     ov.selecting = true;
@@ -2594,8 +2808,9 @@ impl PointerHandler for OverlayState {
                     if button == 0x110 {
                         self.active_surface = Some(event.surface.clone());
                         let ov = &mut self.overlays[idx];
-                        ov.start = Some((lx, ly));
-                        ov.current = Some((lx, ly));
+                        let point = ov.grid_point((lx, ly));
+                        ov.start = Some(point);
+                        ov.current = Some(point);
                         ov.area_drag = Some(AreaDrag::Drawing);
                         ov.selecting = true;
                         pending_redraw[idx] = true;
@@ -2615,7 +2830,7 @@ impl PointerHandler for OverlayState {
                             {
                                 let rect = clamp_selection_rect(
                                     selection_rect_from_drag((sx, sy), (cx, cy)),
-                                    (ov.surface_w, ov.surface_h),
+                                    ov.grid,
                                 );
                                 ov.selection = Some(rect);
                                 ov.start = None;
@@ -2628,11 +2843,7 @@ impl PointerHandler for OverlayState {
                             // Legacy `--select`: return the completed selection
                             // along with this output's size and identity.
                             let ov = &self.overlays[idx];
-                            let result = (
-                                ov.selection,
-                                (ov.surface_w, ov.surface_h),
-                                ov.output_name.clone(),
-                            );
+                            let result = (ov.selection, ov.grid, ov.output_name.clone());
                             self.selection_result = Some(result);
                             self.exit = true;
                         } else {
@@ -2643,7 +2854,8 @@ impl PointerHandler for OverlayState {
                 }
                 PointerEventKind::Motion { .. } if self.overlays[idx].selecting => {
                     let ov = &mut self.overlays[idx];
-                    let surface_size = (ov.surface_w, ov.surface_h);
+                    let surface_size = ov.grid;
+                    let (lx, ly) = ov.grid_point((lx, ly));
                     match ov.area_drag {
                         Some(AreaDrag::Drawing) => ov.current = Some((lx, ly)),
                         Some(AreaDrag::Moving {
@@ -2841,6 +3053,16 @@ mod tests {
     use crate::session::{OutputDestination, SaveLocationChoice};
 
     #[test]
+    fn the_selection_grid_is_the_frozen_frame_else_the_buffer() {
+        assert_eq!(
+            selection_grid(Some((1920, 1080)), (1280, 720), 2),
+            (1920, 1080)
+        );
+        assert_eq!(selection_grid(None, (1280, 720), 2), (2560, 1440));
+        assert_eq!(selection_grid(Some((0, 0)), (1280, 720), 0), (1280, 720));
+    }
+
+    #[test]
     fn a_frozen_frame_covers_its_surface_exactly() {
         // A viewport maps any scale, fractional included.
         assert_eq!(
@@ -2892,6 +3114,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_typed_size_changes_only_what_area_mode_draws() {
+        let mut entry = SizeEntry::default();
+        entry.key(Keysym::_1);
+        let area = hud_key(CaptureMode::Area);
+        let typed = FrameKey {
+            typing: Some(entry),
+            ..area
+        };
+        assert_ne!(area.visible(), typed.visible());
+
+        let window = hud_key(CaptureMode::Window);
+        let typed = FrameKey {
+            typing: Some(entry),
+            ..window
+        };
+        assert_eq!(window.visible(), typed.visible());
+    }
+
     fn hud_key(mode: CaptureMode) -> FrameKey {
         FrameKey {
             size: (800, 600, 2),
@@ -2900,6 +3141,7 @@ mod tests {
                 ..GraphicalPreferences::default()
             }),
             selection: Some((10, 10, 40, 40)),
+            typing: None,
             window_highlight: Some((0, 0, 100, 100)),
             window_target: Some((5, 5)),
             toolbar: Some(None),
@@ -3287,11 +3529,12 @@ mod tests {
             highlight,
             target,
             guides: None,
+            label: None,
             toolbar: None,
             loupe: None,
         };
         let mut pixels = vec![0xdead_beef; w * h];
-        scene::paint(&mut pixels, &scene, None, None, scene.screen());
+        scene::paint(&mut pixels, &scene, None, None, None, scene.screen());
         pixels
     }
 
@@ -3358,15 +3601,6 @@ mod tests {
         assert_eq!(pixels[10 * 20 + 10], border);
         assert_eq!(pixels[10 * 20], border);
         assert_eq!(pixels[10], border);
-    }
-
-    #[test]
-    fn scales_geometry_into_physical_pixels() {
-        // A logical point/rect maps to physical coordinates at the buffer scale.
-        assert_eq!(scaled_point(Some((10.0, 20.0)), 2), Some((20.0, 40.0)));
-        assert_eq!(scaled_rect(Some((5, 6, 7, 8)), 2), Some((10, 12, 14, 16)));
-        assert_eq!(scaled_point(None, 2), None);
-        assert_eq!(scaled_rect(None, 2), None);
     }
 
     #[test]
@@ -3619,6 +3853,7 @@ mod hotpath_profile {
             highlight: window_highlight_outline((5, 5, 50, 40), pw, ph, scale, 1, 2),
             target: None,
             guides: None,
+            label: None,
             toolbar: toolbar.as_ref().map(|(pixmap, ox, oy)| Sprite {
                 ox: *ox,
                 oy: *oy,
@@ -3643,7 +3878,7 @@ mod hotpath_profile {
         let pixmap = toolbar.as_ref().map(|(pixmap, _, _)| pixmap);
         for (old, new) in [(None, &before), (Some(&before), &after)] {
             for rect in scene::damage(old, new) {
-                scene::paint(&mut pixels, new, pixmap, None, rect);
+                scene::paint(&mut pixels, new, pixmap, None, None, rect);
             }
         }
 
@@ -3654,6 +3889,14 @@ mod hotpath_profile {
             (90, 80),
             (lw as u32, lh as u32),
         );
+        let rect = selection::arrow_selection_rect(
+            rect,
+            Keysym::Right,
+            KeyModifiers::default(),
+            (lw as u32, lh as u32),
+        )
+        .unwrap();
+        let _ = selection::draw_label("80×70", scale as f64, &appearance);
         let snapshot = OutputSnapshot {
             logical: LogicalOutput {
                 name: "eDP-1".to_string(),
@@ -3694,6 +3937,8 @@ mod hotpath_profile {
             "paint",
             "move_selection_rect",
             "resize_selection_rect",
+            "arrow_selection_rect",
+            "draw_label",
             "selected_area_image",
         ] {
             assert!(json.contains(name), "{name} missing from report:\n{json}");
