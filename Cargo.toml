@@ -1,17 +1,19 @@
 [package]
 name = "crabture"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 description = "Standalone Linux screenshot tool — no external dependencies required. Supports X11 and Wayland."
 license = "GPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/piny4man/crabture"
-homepage = "https://github.com/piny4man/crabture"
+homepage = "https://www.pinya.dev/docs/crabture"
 keywords = ["screenshot", "wayland", "x11", "linux", "clipboard"]
 categories = ["command-line-utilities"]
 include = [
     "src/**",
     "assets/**",
+    "tests/**",
+    "packaging/*.desktop",
     "appearance.example.toml",
     "Cargo.toml",
     "README.md",
