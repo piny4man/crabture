@@ -91,6 +91,8 @@ That opens the graphical overlay. Choose `AREA`, `WINDOW`, or `SCREEN`, then cap
 | Capture the full primary screen immediately | `crabture --instant` |
 | Capture monitor 2 immediately | `crabture --monitor 2` |
 | Draw a fast area selection directly | `crabture --select` |
+| Pick a color from the screen, print and copy it | `crabture --pick-color` |
+| Pick a color and only print it | `crabture --pick-color --no-copy` |
 | Capture exact coordinates | `crabture --region 100,200,800x600` |
 | Copy instead of saving from a direct command | `crabture --instant --copy` |
 | Save JPG files | `crabture --instant --format jpg` |
@@ -115,6 +117,12 @@ crabture --monitor 2
 
 # Interactive area selection
 crabture --select
+
+# Pick a color: prints #rrggbb, copies it, and notifies
+crabture --pick-color
+
+# Pick a color for a script, without touching the clipboard
+color=$(crabture --pick-color --no-copy)
 
 # Capture a region by coordinates
 crabture --region 100,200,800x600
@@ -155,6 +163,8 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `X`: Copy the color under the loupe's center to the clipboard as `#rrggbb` and close.
 - `Enter`: Confirm the current mode's target.
 - `Escape`, right-click, or `CANCEL`: Exit without writing files or changing the clipboard.
+
+`crabture --pick-color` freezes the screen and shows only the loupe, over an undimmed screen without the pointer drawn in. Click, `X`, or `Enter` picks the color under the loupe's center: crabture prints it to stdout as `#rrggbb`, copies it, and sends a "Color copied" notification. With `--no-copy` it only prints. `Escape` or right-click cancels with a nonzero exit status and prints nothing.
 
 ## Platform Notes
 

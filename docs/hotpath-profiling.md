@@ -27,7 +27,7 @@ unless redirected with `HOTPATH_OUTPUT_FORMAT=json` and
 `HOTPATH_OUTPUT_PATH=<file>`.
 
 Only overlay runs are profiled: the guards sit on the graphical HUD (default,
-`--measure`) and `--select` entry points in `main.rs`, after the clipboard
+`--measure`), `--select` and `--pick-color` entry points in `main.rs`, after the clipboard
 daemon and `--list-monitors` branches, so those print no report.
 
 Build the profiling binary into its own target directory so it does not
@@ -49,12 +49,13 @@ and exits 0. Combined with capture flags it still only measures.
 
 With `CRABTURE_PERF=1` (any value but empty or `0`) the overlay prints one
 stderr line per sample, `crabture-perf <metric> <surface> <ms>`, where
-`<surface>` is `hud` (graphical UI) or `select` (legacy `--select`):
+`<surface>` is `hud` (graphical UI), `select` (legacy `--select`) or `pick`
+(`--pick-color`):
 
 | Metric | From | To |
 | --- | --- | --- |
 | `first-present` | process start (`main`) | the first presented overlay frame on any output |
-| `first-content-present` | process start (`main`) | the first presented frame on the output that draws the toolbar (`hud`), or any frame (`select`) |
+| `first-content-present` | process start (`main`) | the first presented frame on the output that draws the toolbar (`hud`), or any frame (`select`, `pick`) |
 | `area-drag-input-to-present` | pointer motion that draws, moves, or resizes the HUD selection | the first presented frame with a visible change |
 | `select-drag-input-to-present` | pointer motion that draws the `--select` selection | as above |
 | `loupe-motion-input-to-present` | pointer motion that only moves the magnifier loupe (no drag) | as above |
@@ -119,6 +120,7 @@ profile afterwards (`powerprofilesctl get`).
 CRABTURE_PERF=1 HOTPATH_OUTPUT_FORMAT=json HOTPATH_OUTPUT_PATH=/tmp/ct-hotpath.json \
   target/hotpath/release/crabture 2>>/tmp/ct-perf.log
 CRABTURE_PERF=1 target/release/crabture --select 2>>/tmp/ct-perf.log >/dev/null
+CRABTURE_PERF=1 target/release/crabture --pick-color --no-copy 2>>/tmp/ct-perf.log
 scripts/perf-summary.sh /tmp/ct-perf.log
 ```
 
@@ -142,8 +144,8 @@ at least 30 samples.
   `load_runtime_appearance` → `appearance::{load_from_default_path,
   load_from_path, load_optional_theme, load_font, font_from_path,
   fc_match_family, bundled_font}`, `run_screenshot_hud` /
-  `run_selection_overlay` with `hud::connect`, `hud::roundtrip`
-  (`select::*` for `--select`), `hud::configure`,
+  `run_selection_overlay` / `run_pick_overlay` with `hud::connect`, `hud::roundtrip`
+  (`select::*` for `--select` and `--pick-color`), `hud::configure`,
   `OverlayState::{create_overlays, open}`, and the
   `SlotPool::new (surface|configure|draw)` allocations.
 - Draw: `OutputOverlay::{draw, paint, hud_scene}`, `scene::{damage, paint}`,

@@ -329,6 +329,43 @@ mode, 200 `xdotool mousemove` steps 10 ms apart, 3 sessions per row
   motion there needs `ydotoold`, which moves the real pointer. Measure it by
   hand with `CRABTURE_PERF=1` in area mode while moving the mouse.
 
+## Terminal color picker (NUKE-339, 2026-12-29)
+
+`crabture --pick-color` reuses the `--select` frozen-frame overlay with only
+the loupe on it. Budget: open to first content no worse than `--select`,
+`draw_loupe` ≤ 2 ms, pointer feedback p95 ≤ 25 ms.
+
+X11, on the nested `Xwayland :7 -geometry 2880x1800` server, scale 1, with
+`cursor=false` so `--select` freezes the same frame as the picker (which
+never draws the pointer in). Each open was cancelled with `Escape` after
+0.5 s (`--measure` cancels by itself), with 0.6 s between runs, n = 20 per
+row, interleaved:
+
+| | open to first content, median / p95 |
+| --- | --- |
+| `--select` | 24.1 / 72.7 ms |
+| `--pick-color --no-copy` | 23.4 / 92.9 ms |
+| `--measure` (HUD) | 23.6 / 108.5 ms |
+
+- The picker opens as fast as `--select`. The p95 tails come from the nested
+  server under the live compositor, not from the code: in those runs
+  `X11::capture_outputs` (the root `GetImage`) took about 30 ms instead of
+  8 ms, in every mode.
+- A first pass with no pause between runs put the picker and the HUD at about
+  130 ms. Each started right after the previous instance closed, while the
+  nested server was still repainting. Keep a pause between runs when you
+  compare X11 opens.
+- Loupe in pick mode: 200 `xdotool mousemove` steps 10 ms apart, 4 sessions,
+  201 loupe draws each. `draw_loupe` p50 72–74 µs, p95 87–97 µs.
+  `scene::paint` p95 71–87 µs, `x11::composite` p95 148–157 µs. Without the
+  `X copy` hint the label is shorter, so the draw costs a little less than in
+  the HUD.
+- `Enter` printed exactly `#000000\n` (the nested root is black) and exited
+  0. `Escape` printed nothing and exited 1.
+- Still unmeasured: Wayland `pick` open and `loupe-motion-input-to-present`.
+  Measure them by hand with
+  `CRABTURE_PERF=1 crabture --pick-color --no-copy`, moving the mouse.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is
