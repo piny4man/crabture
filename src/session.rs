@@ -151,6 +151,8 @@ pub enum SessionCommand {
     CaptureArea(AreaSelection, GraphicalPreferences),
     CaptureWindow(WindowSelection, GraphicalPreferences),
     CaptureFullScreen(FullScreenSelection, GraphicalPreferences),
+    /// Copy a color picked with the loupe, as `#rrggbb`, and end the session.
+    CopyColor(String),
     Capture,
     Cancel,
 }
@@ -162,6 +164,7 @@ pub enum SessionOutcome {
     CaptureArea(AreaSelection, GraphicalPreferences),
     CaptureWindow(WindowSelection, GraphicalPreferences),
     CaptureFullScreen(FullScreenSelection, GraphicalPreferences),
+    CopyColor(String),
     Unsupported(String),
 }
 
@@ -242,6 +245,7 @@ impl CaptureSession {
             SessionCommand::CaptureFullScreen(_, _) => {
                 SessionOutcome::Unsupported(self.unsupported_message())
             }
+            SessionCommand::CopyColor(color) => SessionOutcome::CopyColor(color),
             SessionCommand::Cancel => SessionOutcome::Cancelled,
             SessionCommand::Capture => SessionOutcome::Unsupported(self.unsupported_message()),
         }
@@ -277,6 +281,16 @@ mod tests {
                 "Capture",
                 "Cancel",
             ]
+        );
+    }
+
+    #[test]
+    fn a_picked_color_ends_the_session_to_be_copied() {
+        let mut session = CaptureSession::default();
+
+        assert_eq!(
+            session.handle(SessionCommand::CopyColor("#ab12cd".into())),
+            SessionOutcome::CopyColor("#ab12cd".into())
         );
     }
 

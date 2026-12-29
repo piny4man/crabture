@@ -279,7 +279,8 @@ impl X11 {
             }),
             window_rects,
             (i32::from(pointer.root_x), i32::from(pointer.root_y)),
-        );
+        )
+        .with_frames(snapshots.iter().map(|snapshot| &snapshot.image).collect());
         let keyboard = Keyboard::load(&self.conn)?;
         let mut windows = snapshots
             .iter()
@@ -365,7 +366,8 @@ impl X11 {
         for (idx, window) in windows.iter_mut().enumerate() {
             let scene = ui.scene(idx);
             let toolbar = scene.toolbar.and_then(|_| ui.toolbar_pixmap());
-            window.show(self, scene, toolbar)?;
+            let loupe = scene.loupe.and_then(|_| ui.loupe_pixmap());
+            window.show(self, scene, toolbar, loupe)?;
         }
         Ok(())
     }
@@ -486,9 +488,15 @@ impl<'a> OverlayWindow<'a> {
     }
 
     /// Bring the window up to date with `scene`, sending only what changed.
-    fn show(&mut self, x11: &X11, scene: Scene, toolbar: Option<&Pixmap>) -> Result<()> {
+    fn show(
+        &mut self,
+        x11: &X11,
+        scene: Scene,
+        toolbar: Option<&Pixmap>,
+        loupe: Option<&Pixmap>,
+    ) -> Result<()> {
         for rect in scene::damage(self.scene.as_ref(), &scene) {
-            scene::paint(&mut self.overlay, &scene, toolbar, rect);
+            scene::paint(&mut self.overlay, &scene, toolbar, loupe, rect);
             self.put(x11, rect)?;
         }
         self.scene = Some(scene);

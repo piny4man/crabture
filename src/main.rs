@@ -19,6 +19,7 @@ use xcap::{Monitor, Window};
 
 mod appearance;
 mod frame;
+mod loupe;
 mod open;
 mod overlay;
 mod perf;
@@ -182,6 +183,7 @@ impl CopiedOutput {
 
 const CLIPBOARD_IMAGE_MAGIC: &[u8; 8] = b"CBTRGBA1";
 const CLIPBOARD_IMAGE_HEADER_LEN: usize = 16;
+const CLIPBOARD_TEXT_MAGIC: &[u8; 8] = b"CBTTEXT1";
 
 impl ClipboardDaemonCommand {
     fn args(&self) -> [&Path; 2] {
@@ -473,6 +475,11 @@ fn finish_graphical_session(
             save_graphical_preferences(&preferences).ok();
             let img = selected_full_screen_image(snapshots, &selection)?;
             save_graphical_capture(img, preferences)
+        }
+        SessionOutcome::CopyColor(color) => {
+            copy_text_to_clipboard(&color)?;
+            notify("Color copied", &color);
+            Ok(())
         }
         SessionOutcome::Unsupported(message) => bail!(message),
     }
@@ -1626,7 +1633,17 @@ fn copy_to_clipboard(img: &image::RgbaImage) -> Result<()> {
     //   3. The parent returns immediately.
     let tmp = env::temp_dir().join(format!("crabture_clip_{}.rgba", process::id()));
     write_clipboard_image(&tmp, img)?;
+    spawn_clipboard_daemon(tmp)
+}
 
+/// Copy `text` the same way as an image: the daemon keeps it on the clipboard.
+fn copy_text_to_clipboard(text: &str) -> Result<()> {
+    let tmp = env::temp_dir().join(format!("crabture_clip_{}.txt", process::id()));
+    write_clipboard_text(&tmp, text)?;
+    spawn_clipboard_daemon(tmp)
+}
+
+fn spawn_clipboard_daemon(tmp: PathBuf) -> Result<()> {
     let command = clipboard_daemon_command(
         env::current_exe().context("could not find own executable")?,
         tmp,
@@ -1656,6 +1673,24 @@ fn write_clipboard_image(path: &Path, img: &image::RgbaImage) -> Result<()> {
     bytes.extend_from_slice(raw);
 
     fs::write(path, bytes).context("failed to write clipboard temp file")
+}
+
+fn write_clipboard_text(path: &Path, text: &str) -> Result<()> {
+    let mut bytes = Vec::with_capacity(CLIPBOARD_TEXT_MAGIC.len() + text.len());
+    bytes.extend_from_slice(CLIPBOARD_TEXT_MAGIC);
+    bytes.extend_from_slice(text.as_bytes());
+    fs::write(path, bytes).context("failed to write clipboard temp file")
+}
+
+/// The text in a clipboard temp file, or `None` when it holds an image.
+fn read_clipboard_text(path: &Path) -> Result<Option<String>> {
+    let bytes = fs::read(path).context("clipboard daemon: failed to read clipboard data")?;
+    match bytes.strip_prefix(CLIPBOARD_TEXT_MAGIC) {
+        Some(text) => String::from_utf8(text.to_vec())
+            .map(Some)
+            .context("clipboard daemon: clipboard text is not UTF-8"),
+        None => Ok(None),
+    }
 }
 
 fn read_clipboard_image(path: &Path) -> Result<image::RgbaImage> {
@@ -1699,6 +1734,15 @@ fn read_clipboard_image(path: &Path) -> Result<image::RgbaImage> {
 fn clipboard_daemon(path: &Path) -> Result<()> {
     use arboard::SetExtLinux;
 
+    if let Some(text) = read_clipboard_text(path)? {
+        fs::remove_file(path).ok();
+        let mut clipboard = Clipboard::new().context("failed to open clipboard")?;
+        return clipboard
+            .set()
+            .wait()
+            .text(text)
+            .context("failed to set clipboard text");
+    }
     let img = read_clipboard_image(path)?;
 
     // Clean up the temp file now that we have the data in memory.
@@ -2680,6 +2724,23 @@ mod tests {
         fs::remove_file(&path).ok();
 
         assert_eq!(decoded, img);
+    }
+
+    #[test]
+    fn clipboard_temp_text_round_trips_and_is_told_from_an_image() {
+        let dir = env::temp_dir();
+        let text = dir.join(format!("crabture_clip_test_{}.txt", process::id()));
+        let image = dir.join(format!("crabture_clip_test_{}.img", process::id()));
+        write_clipboard_text(&text, "#ab12cd").expect("write clipboard text");
+        let img = image::RgbaImage::from_raw(1, 1, vec![1, 2, 3, 255]).unwrap();
+        write_clipboard_image(&image, &img).expect("write clipboard image");
+        let read = read_clipboard_text(&text).expect("read clipboard text");
+        let not_text = read_clipboard_text(&image).expect("read clipboard image");
+        fs::remove_file(&text).ok();
+        fs::remove_file(&image).ok();
+
+        assert_eq!(read.as_deref(), Some("#ab12cd"));
+        assert_eq!(not_text, None);
     }
 
     #[test]

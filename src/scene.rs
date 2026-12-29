@@ -172,6 +172,8 @@ pub struct Scene {
     pub highlight: Option<Outline>,
     pub target: Option<Crosshair>,
     pub toolbar: Option<Sprite>,
+    /// The magnifier loupe, drawn over everything else.
+    pub loupe: Option<Sprite>,
 }
 
 impl Scene {
@@ -208,6 +210,10 @@ pub fn damage(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
     if old.toolbar != new.toolbar {
         rects.extend(old.toolbar.map(|s| s.bounds(w, h)));
         rects.extend(new.toolbar.map(|s| s.bounds(w, h)));
+    }
+    if old.loupe != new.loupe {
+        rects.extend(old.loupe.map(|s| s.bounds(w, h)));
+        rects.extend(new.loupe.map(|s| s.bounds(w, h)));
     }
 
     let mut unique: Vec<Rect> = Vec::with_capacity(rects.len());
@@ -246,10 +252,16 @@ fn outline_damage(old: Option<Outline>, new: Option<Outline>, rects: &mut Vec<Re
 }
 
 /// Repaint `scene` inside `clip`: the background, then the outlines, the
-/// crosshair, and the toolbar, exactly as a full repaint would draw them
-/// there.  `toolbar` is the pixmap of `scene.toolbar`.
+/// crosshair, the toolbar and the loupe, exactly as a full repaint would draw
+/// them there.  `toolbar` and `loupe` are the pixmaps of those sprites.
 #[hotpath::measure]
-pub fn paint(pixels: &mut [u32], scene: &Scene, toolbar: Option<&Pixmap>, clip: Rect) {
+pub fn paint(
+    pixels: &mut [u32],
+    scene: &Scene,
+    toolbar: Option<&Pixmap>,
+    loupe: Option<&Pixmap>,
+    clip: Rect,
+) {
     let (w, h) = (scene.width, scene.height);
     let clip = clip.intersect(&scene.screen());
     if clip.is_empty() {
@@ -268,6 +280,9 @@ pub fn paint(pixels: &mut [u32], scene: &Scene, toolbar: Option<&Pixmap>, clip: 
         }
     }
     if let (Some(sprite), Some(pixmap)) = (scene.toolbar, toolbar) {
+        render::blit_argb(pixels, w, h, pixmap, sprite.ox, sprite.oy, clip);
+    }
+    if let (Some(sprite), Some(pixmap)) = (scene.loupe, loupe) {
         render::blit_argb(pixels, w, h, pixmap, sprite.ox, sprite.oy, clip);
     }
 }
@@ -299,6 +314,7 @@ mod tests {
             highlight: None,
             target: None,
             toolbar: None,
+            loupe: None,
         }
     }
 
@@ -352,17 +368,41 @@ mod tests {
         pixmap
     }
 
+    /// An opaque loupe pixmap that differs per generation.
+    fn loupe_pixmap(sprite: Sprite) -> Pixmap {
+        let mut pixmap = Pixmap::new(sprite.width as u32, sprite.height as u32).unwrap();
+        for (i, px) in pixmap
+            .data_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let v = ((i as u64 * 7 + sprite.generation * 31) % 256) as u8;
+            px.copy_from_slice(&[v, 255 - v, v / 2, 255]);
+        }
+        pixmap
+    }
+
     fn full(scene: &Scene) -> Vec<u32> {
         let mut pixels = vec![0xdead_beef; W * H];
         let pixmap = scene.toolbar.map(|s| pixmap(s.generation));
-        paint(&mut pixels, scene, pixmap.as_ref(), scene.screen());
+        let loupe = scene.loupe.map(loupe_pixmap);
+        paint(
+            &mut pixels,
+            scene,
+            pixmap.as_ref(),
+            loupe.as_ref(),
+            scene.screen(),
+        );
         pixels
     }
 
     fn update(pixels: &mut [u32], old: Option<&Scene>, new: &Scene) {
         let pixmap = new.toolbar.map(|s| pixmap(s.generation));
+        let loupe = new.loupe.map(loupe_pixmap);
         for rect in damage(old, new) {
-            paint(pixels, new, pixmap.as_ref(), rect);
+            paint(pixels, new, pixmap.as_ref(), loupe.as_ref(), rect);
         }
     }
 
@@ -426,6 +466,21 @@ mod tests {
                     color: BORDER,
                 }),
                 ..clear
+            },
+            Scene {
+                selection: selection(10, 10, 100, 80),
+                loupe: loupe(100, 80, 1),
+                ..base()
+            },
+            Scene {
+                selection: selection(10, 10, 110, 90),
+                loupe: loupe(110, 90, 2),
+                ..base()
+            },
+            Scene {
+                toolbar: toolbar(90, 1),
+                loupe: loupe(210, 140, 3),
+                ..base()
             },
         ]
     }
@@ -500,5 +555,32 @@ mod tests {
             ..old
         };
         assert_eq!(damage(Some(&old), &new), vec![Rect::new(90, 120, 150, 150)]);
+    }
+
+    fn loupe(ox: i32, oy: i32, generation: u64) -> Option<Sprite> {
+        Some(Sprite {
+            ox,
+            oy,
+            width: 40,
+            height: 50,
+            generation,
+        })
+    }
+
+    #[test]
+    fn moving_the_loupe_repaints_where_it_was_and_where_it_is() {
+        let old = Scene {
+            selection: selection(10, 10, 100, 80),
+            loupe: loupe(100, 80, 1),
+            ..base()
+        };
+        let new = Scene {
+            loupe: loupe(110, 90, 2),
+            ..old
+        };
+        let damage = damage(Some(&old), &new);
+        assert!(damage.contains(&Rect::new(100, 80, 140, 130)), "{damage:?}");
+        assert!(damage.contains(&Rect::new(110, 90, 150, 140)), "{damage:?}");
+        assert_eq!(damage.len(), 2);
     }
 }
