@@ -436,7 +436,7 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
         .join()
         .map_err(|_| anyhow!("screen capture panicked"))??;
     let (command, shown) = hud.context("graphical UI failed")?;
-    remember_cursor(preferences, shown);
+    remember_toggles(preferences, shown);
 
     finish_graphical_session(&mut session, command, &snapshots, |selection| {
         selected_window_image(&snapshots, selection)
@@ -459,7 +459,7 @@ fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
         measure,
     )?;
     if let Some(shown) = shown {
-        remember_cursor(preferences, shown);
+        remember_toggles(preferences, shown);
     }
     let Outcome::Command(command) = outcome else {
         return Ok(());
@@ -469,10 +469,10 @@ fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
     })
 }
 
-/// Store a cursor choice the toolbar made, whatever it did next.  A capture
-/// stores every preference again afterwards.
-fn remember_cursor(loaded: GraphicalPreferences, shown: GraphicalPreferences) {
-    if let Some(preferences) = cursor_change(loaded, shown) {
+/// Store the cursor and guides choices the toolbar made, whatever it did
+/// next.  A capture stores every preference again afterwards.
+fn remember_toggles(loaded: GraphicalPreferences, shown: GraphicalPreferences) {
+    if let Some(preferences) = toggle_change(loaded, shown) {
         save_graphical_preferences(&preferences).ok();
     }
 }
@@ -577,7 +577,7 @@ fn save_graphical_preferences(preferences: &GraphicalPreferences) -> Result<()> 
 
 fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String {
     format!(
-        "output={}\nformat={}\nlocation={}\nmode={}\ncursor={}\n",
+        "output={}\nformat={}\nlocation={}\nmode={}\ncursor={}\nguides={}\n",
         preferences.output.as_str(),
         preferences.format.as_str(),
         preferences.location.as_str(),
@@ -587,6 +587,7 @@ fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String
             session::CaptureMode::FullScreen => "full_screen",
         },
         preferences.cursor,
+        preferences.guides,
     )
 }
 
@@ -608,6 +609,7 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
                 }
             }
             "cursor" => preferences.cursor = value.trim().parse().ok()?,
+            "guides" => preferences.guides = value.trim().parse().ok()?,
             _ => return None,
         }
     }
@@ -616,16 +618,19 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
 }
 
 /// The preferences to store when the toolbar closed without a capture: the
-/// cursor choice only shows in the next capture, so it is kept even then.
-/// `None` when it did not change.
-fn cursor_change(
+/// cursor and guides choices only matter in a later session, so they are kept
+/// even then.  `None` when neither changed.
+fn toggle_change(
     loaded: GraphicalPreferences,
     shown: GraphicalPreferences,
 ) -> Option<GraphicalPreferences> {
-    (shown.cursor != loaded.cursor).then_some(GraphicalPreferences {
-        cursor: shown.cursor,
-        ..loaded
-    })
+    (shown.cursor != loaded.cursor || shown.guides != loaded.guides).then_some(
+        GraphicalPreferences {
+            cursor: shown.cursor,
+            guides: shown.guides,
+            ..loaded
+        },
+    )
 }
 
 fn run_interactive(shot_dir: &Path, format: &str) -> Result<()> {
@@ -2723,6 +2728,7 @@ mod tests {
                     location: SaveLocationChoice::Screenshots,
                     mode: crate::session::CaptureMode::Area,
                     cursor: false,
+                    guides: false,
                 };
 
                 assert_eq!(graphical_save_plan(preferences), (how, format.as_str()));
@@ -2738,6 +2744,7 @@ mod tests {
             location: SaveLocationChoice::CurrentDirectory,
             mode: crate::session::CaptureMode::Window,
             cursor: true,
+            guides: true,
         };
 
         assert_eq!(
@@ -2775,6 +2782,43 @@ mod tests {
     }
 
     #[test]
+    fn the_guides_preference_is_stored_and_defaults_to_off() {
+        let shown = GraphicalPreferences {
+            guides: true,
+            ..GraphicalPreferences::default()
+        };
+        assert!(serialize_graphical_preferences(&shown).contains("guides=true\n"));
+        assert_eq!(
+            parse_graphical_preferences(&serialize_graphical_preferences(&shown)),
+            Some(shown)
+        );
+        // Files written before the option keep working, with the guides off.
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\ncursor=false\n"
+            ),
+            Some(GraphicalPreferences::default())
+        );
+    }
+
+    #[test]
+    fn a_guides_toggle_is_kept_even_when_the_hud_is_cancelled() {
+        let loaded = GraphicalPreferences::default();
+        let shown = GraphicalPreferences {
+            guides: true,
+            mode: crate::session::CaptureMode::Window,
+            ..loaded
+        };
+        assert_eq!(
+            toggle_change(loaded, shown),
+            Some(GraphicalPreferences {
+                guides: true,
+                ..loaded
+            })
+        );
+    }
+
+    #[test]
     fn a_cursor_toggle_is_kept_even_when_the_hud_is_cancelled() {
         let loaded = GraphicalPreferences {
             format: GraphicalFormat::Jpg,
@@ -2787,13 +2831,13 @@ mod tests {
             ..loaded
         };
         assert_eq!(
-            cursor_change(loaded, shown),
+            toggle_change(loaded, shown),
             Some(GraphicalPreferences {
                 cursor: true,
                 ..loaded
             })
         );
-        assert_eq!(cursor_change(loaded, loaded), None);
+        assert_eq!(toggle_change(loaded, loaded), None);
     }
 
     #[test]

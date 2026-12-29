@@ -366,6 +366,33 @@ row, interleaved:
   Measure them by hand with
   `CRABTURE_PERF=1 crabture --pick-color --no-copy`, moving the mouse.
 
+## Crosshair guides (NUKE-323, 2026-12-29)
+
+`g` draws a full-width and a full-height line through the pointer in the
+HUD's area mode, on every output, one logical pixel thick. `scene::damage`
+repaints only the old and new lines when they move. Budget: the guides add
+≤ 1 ms to the draw, pointer feedback p95 ≤ 25 ms.
+
+X11, on the nested `Xwayland :7 -geometry 2880x1800` server, scale 1, area
+mode with the loupe hidden (`m`), so the guides are the only thing that
+moves. 200 `xdotool mousemove` steps 10 ms apart, 5 sessions per row,
+interleaved:
+
+| | `scene::paint` n / p50 / p95 | `x11::composite` n / p50 / p95 | `scene::damage` p50 / p95 |
+| --- | --- | --- | --- |
+| guides off | 2 / – / – | 3 / – / – | 0.86–0.99 / 1.7–2.4 µs |
+| guides on | 652 / 1.3–1.6 / 11.8–15.8 µs | 653 / 6.9–7.2 / 24.5–29.0 µs | 1.17–1.39 / 2.3–2.6 µs |
+
+- With the guides on, each move repaints about 3 rects (the old and new
+  1 px lines; a line that did not move is skipped). A frame costs about
+  4 × (16 + 29) µs ≈ 0.2 ms at p95, about a fifth of the budget.
+- With the guides off and the loupe hidden, motion changes nothing: the two
+  repaints are the first frame and the toolbar.
+- Comparing the guides' scenes adds about 0.3 µs to `scene::damage`.
+- Still unmeasured: Wayland `guide-motion-input-to-present`. Measure it by
+  hand with `CRABTURE_PERF=1` in area mode, guides on and loupe off, moving
+  the mouse across monitors.
+
 ## Probe notes
 
 - Present time is when the `wp_presentation_feedback.presented` event is

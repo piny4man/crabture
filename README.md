@@ -160,6 +160,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `C` or the `CURSOR` button: Toggle whether the pointer is drawn into captures (off by default). The frame on screen was already captured, so the change applies from the next time crabture opens; the button shows `ON NEXT SHOT` or `OFF NEXT SHOT` until then. The choice is saved even if you cancel, and `--select` uses it too.
 - Loupe: while selecting an area (and in `--select`), a magnifier next to the pointer shows the 15×15 pixels around it at 8×, with a pixel grid, the pixel under the pointer marked, its position, and the selection size. It reads the frozen frame, so it shows exactly what will be captured, and hides over the toolbar.
 - `M`: Show or hide the loupe for the rest of the session.
+- `G`: Toggle crosshair guides: a full-width and a full-height line through the pointer while selecting an area, on every monitor the pointer lines up with. The choice is saved, even if you cancel.
 - `X`: Copy the color under the loupe's center to the clipboard as `#rrggbb` and close.
 - `Enter`: Confirm the current mode's target.
 - `Escape`, right-click, or `CANCEL`: Exit without writing files or changing the clipboard.
@@ -184,7 +185,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 
 ## Appearance
 
-Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location/cursor stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading.
+Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location/cursor/guides stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading.
 
 Without that file, crabture keeps the built-in dark toolbar palette and bundled Roboto Medium. An explicit `[appearance] theme_file` opts into a Swatches v1 theme. Relative paths resolve against the appearance file's directory; `~/` expands to `$HOME`.
 

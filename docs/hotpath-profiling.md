@@ -59,6 +59,7 @@ stderr line per sample, `crabture-perf <metric> <surface> <ms>`, where
 | `area-drag-input-to-present` | pointer motion that draws, moves, or resizes the HUD selection | the first presented frame with a visible change |
 | `select-drag-input-to-present` | pointer motion that draws the `--select` selection | as above |
 | `loupe-motion-input-to-present` | pointer motion that only moves the magnifier loupe (no drag) | as above |
+| `guide-motion-input-to-present` | pointer motion that only moves the crosshair guides (no drag, loupe hidden with `m`) | as above |
 | `window-highlight-input-to-present` | pointer motion that changes the window-mode highlight or crosshair | as above |
 | `hud-hover-input-to-present` | pointer motion onto or off a toolbar button | as above |
 | `hud-press-input-to-present` | a toolbar click that keeps the HUD open (mode, output, location, format) | as above |

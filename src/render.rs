@@ -1139,6 +1139,7 @@ mod tests {
                             location,
                             mode,
                             cursor: mode == CaptureMode::Window,
+                            guides: mode == CaptureMode::Area,
                         };
                         let appearance = appearance();
                         let layout = toolbar_layout(1920, 1080, p, false, &appearance);

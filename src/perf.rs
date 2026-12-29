@@ -26,6 +26,8 @@ pub enum InputKind {
     SelectDrag,
     /// Moving the magnifier loupe without dragging a selection.
     LoupeMotion,
+    /// Moving the crosshair guides without dragging or showing the loupe.
+    GuideMotion,
     /// Moving over windows in window mode (highlight or crosshair).
     WindowHighlight,
     /// Moving onto or off a toolbar button.
@@ -43,6 +45,7 @@ impl InputKind {
             Self::AreaDrag => "area-drag-input-to-present",
             Self::SelectDrag => "select-drag-input-to-present",
             Self::LoupeMotion => "loupe-motion-input-to-present",
+            Self::GuideMotion => "guide-motion-input-to-present",
             Self::WindowHighlight => "window-highlight-input-to-present",
             Self::HudHover => "hud-hover-input-to-present",
             Self::HudPress => "hud-press-input-to-present",
@@ -56,6 +59,7 @@ impl InputKind {
             Self::AreaDrag => "area-drag-input-unanswered",
             Self::SelectDrag => "select-drag-input-unanswered",
             Self::LoupeMotion => "loupe-motion-input-unanswered",
+            Self::GuideMotion => "guide-motion-input-unanswered",
             Self::WindowHighlight => "window-highlight-input-unanswered",
             Self::HudHover => "hud-hover-input-unanswered",
             Self::HudPress => "hud-press-input-unanswered",
@@ -184,10 +188,11 @@ impl OpenProbe {
 mod tests {
     use super::*;
 
-    const ALL: [InputKind; 7] = [
+    const ALL: [InputKind; 8] = [
         InputKind::AreaDrag,
         InputKind::SelectDrag,
         InputKind::LoupeMotion,
+        InputKind::GuideMotion,
         InputKind::WindowHighlight,
         InputKind::HudHover,
         InputKind::HudPress,
@@ -224,6 +229,7 @@ mod tests {
                 "area-drag-input-to-present",
                 "select-drag-input-to-present",
                 "loupe-motion-input-to-present",
+                "guide-motion-input-to-present",
                 "window-highlight-input-to-present",
                 "hud-hover-input-to-present",
                 "hud-press-input-to-present",
