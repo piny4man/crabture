@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "crabture"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
