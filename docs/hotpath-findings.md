@@ -273,8 +273,37 @@ Turning the cursor on did not add time. The p95 difference (−2.3 ms) is in
 the noise of Hyprland's screencopy, whose run-to-run spread is about 17 ms.
 The budget was a p95 change of at most 1 ms. Strictly, the measured gap is
 larger than that, but it goes the other way, so the option costs nothing
-measurable. The X11 path (XFixes cursor image blended into each monitor's
-image) was not measured on this machine.
+measurable. The X11 cursor path is measured in the X11 baseline below.
+
+## X11 open baseline (NUKE-321, 2026-12-29)
+
+There is no Xvfb or Xephyr on this machine, so the X11 backend ran on a
+rootful nested Xwayland server (`Xwayland :7 -geometry 2880x1800`) with
+`WAYLAND_DISPLAY` unset and no window manager. The hotpath build was opened
+with `CRABTURE_PERF=1 crabture --measure`. On X11, `--measure` cancels the
+HUD by itself once the first frame is drawn, so no key had to be injected.
+One 2880×1800 screen, 24-bit; runs alternated `cursor=false` and `cursor=true`,
+n = 20 per row:
+
+| | open to first content, median / p95 | `X11::capture_outputs`, median / p95 |
+| --- | --- | --- |
+| `cursor=false` | 20.9 / 22.2 ms | 7.8 / 8.6 ms |
+| `cursor=true` | 21.2 / 23.1 ms | 8.2 / 9.5 ms |
+
+- The XFixes cursor image and its blend add 0.4 ms at the median and 0.9 ms
+  at p95. That is inside NUKE-320's 1 ms budget.
+- In one profiled open (21.6 ms), most of the time goes to:
+  - `capture_outputs`, the root `GetImage`: 9.2 ms
+  - `x11::composite`, which blends the overlay into the frozen image: 6.7 ms
+  - `scene::paint`: 1.2 ms
+  - the toolbar: 0.75 ms
+  - `window_rects`: 0.08 ms
+- Under Wayland on the same panel, the HUD opens in about 45 ms. The X11
+  number is lower because the image is a plain `GetImage` from a nested
+  server with nothing else running, not a compositor screencopy. Treat it as
+  a baseline for X11 changes, not as a Wayland vs X11 comparison.
+- Still unmeasured: a real X server with a window manager, several RandR
+  monitors, and `Xft.dpi` scaling.
 
 ## Probe notes
 
