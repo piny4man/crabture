@@ -155,6 +155,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `›` on the Output, Format, and Location buttons: clicking cycles to the next value.
 - `PNG`, `JPG`: Choose the saved image format.
 - `A`: Area mode. Drag to draw a selection, adjust it, then press `Enter` or click `CAPTURE`. Hold `Shift` while drawing to lock the aspect ratio: square, or the ratio of the last area captured. `Shift` works in `--select` too.
+- Quick mode: set `quick=copy` or `quick=save` in the preferences file (`quick=off` is the default) and releasing the drag captures the area at once, with no toolbar step, copying or saving as that line says. A window click in window mode uses that output too. Hold `Ctrl` while releasing to keep the selection and adjust it as usual. Moving or resizing a selection never captures. The toolbar's own output choice stays saved for normal captures.
 - `R`: In area mode, bring back the last area captured, on the monitor it was on. It is mapped over if that monitor's resolution changed, and nothing happens if the monitor is not connected. `--last-region` captures it with no overlay and fails when the monitor is gone.
 - `W`: Window mode. Move over or click a window target; click captures the selected target.
 - `Space`: Switches from area mode to window mode.
@@ -193,7 +194,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 
 ## Appearance
 
-Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location/cursor/guides stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading. The last area captured, with its monitor's name, is kept next to it in `last_region`.
+Graphical colors and font are resolved once when the overlay opens. Edit `$XDG_CONFIG_HOME/crabture/appearance.toml` (typically `~/.config/crabture/appearance.toml`) and reopen crabture to apply changes. Capture output/mode/format/location/cursor/guides/quick stay in `$XDG_CONFIG_HOME/crabture/preferences` and are never rewritten by appearance loading. The last area captured, with its monitor's name, is kept next to it in `last_region`.
 
 Without that file, crabture keeps the built-in dark toolbar palette and bundled Roboto Medium. An explicit `[appearance] theme_file` opts into a Swatches v1 theme. Relative paths resolve against the appearance file's directory; `~/` expands to `$HOME`.
 

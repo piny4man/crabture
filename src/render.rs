@@ -1140,6 +1140,7 @@ mod tests {
                             mode,
                             cursor: mode == CaptureMode::Window,
                             guides: mode == CaptureMode::Area,
+                            quick: crate::session::QuickMode::Off,
                         };
                         let appearance = appearance();
                         let layout = toolbar_layout(1920, 1080, p, false, &appearance);

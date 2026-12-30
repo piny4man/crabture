@@ -338,9 +338,11 @@ impl X11 {
                         ui.pointer_moved((i32::from(e.root_x), i32::from(e.root_y)));
                     }
                     Event::ButtonPress(e) => {
+                        ui.set_modifiers(key_modifiers(u16::from(e.state)));
                         ui.button_pressed(e.detail, (i32::from(e.root_x), i32::from(e.root_y)));
                     }
                     Event::ButtonRelease(e) => {
+                        ui.set_modifiers(key_modifiers(u16::from(e.state)));
                         ui.button_released(e.detail, (i32::from(e.root_x), i32::from(e.root_y)));
                     }
                     Event::KeyPress(e) => {
@@ -348,10 +350,7 @@ impl X11 {
                         let keysym = keyboard.keysym(e.detail, state);
                         // Only the arrows repeat: they nudge the selection.
                         if released != Some((e.detail, e.time)) || selection::is_arrow(keysym) {
-                            ui.set_modifiers(KeyModifiers {
-                                shift: state & u16::from(KeyButMask::SHIFT) != 0,
-                                alt: state & u16::from(KeyButMask::MOD1) != 0,
-                            });
+                            ui.set_modifiers(key_modifiers(state));
                             ui.key_pressed(keysym);
                         }
                     }
@@ -726,6 +725,15 @@ fn blend(over: u32, under: [u8; 3]) -> u32 {
         (u32::from(over) + (u32::from(under) * keep + 127) / 255).min(255) as u8
     };
     u32::from_be_bytes([0, mix(r, under[0]), mix(g, under[1]), mix(b, under[2])])
+}
+
+/// The modifiers an X event's state holds.
+fn key_modifiers(state: u16) -> KeyModifiers {
+    KeyModifiers {
+        shift: state & u16::from(KeyButMask::SHIFT) != 0,
+        alt: state & u16::from(KeyButMask::MOD1) != 0,
+        ctrl: state & u16::from(KeyButMask::CONTROL) != 0,
+    }
 }
 
 #[cfg(test)]

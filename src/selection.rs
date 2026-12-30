@@ -24,6 +24,8 @@ const MAX_SIZE_TEXT: usize = 11;
 pub(crate) struct KeyModifiers {
     pub shift: bool,
     pub alt: bool,
+    /// Held on mouse release: keep the normal flow in quick mode.
+    pub ctrl: bool,
 }
 
 /// Whether `keysym` is an arrow key, which auto-repeats while held.
@@ -487,18 +489,22 @@ mod tests {
     const NONE: KeyModifiers = KeyModifiers {
         shift: false,
         alt: false,
+        ctrl: false,
     };
     const SHIFT: KeyModifiers = KeyModifiers {
         shift: true,
         alt: false,
+        ctrl: false,
     };
     const ALT: KeyModifiers = KeyModifiers {
         shift: false,
         alt: true,
+        ctrl: false,
     };
     const ALT_SHIFT: KeyModifiers = KeyModifiers {
         shift: true,
         alt: true,
+        ctrl: false,
     };
 
     fn press(rect: SelectionRect, key: Keysym, modifiers: KeyModifiers) -> Option<SelectionRect> {

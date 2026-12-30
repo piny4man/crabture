@@ -93,6 +93,30 @@ pub fn start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+static RELEASE: OnceLock<Instant> = OnceLock::new();
+
+/// Record the mouse release that ended a quick capture; later calls are
+/// ignored.
+pub fn mark_release(at: Instant) {
+    RELEASE.get_or_init(|| at);
+}
+
+/// The time from a quick release to `now`, or `None` without one.
+pub fn since_release(release: Option<Instant>, now: Instant) -> Option<Duration> {
+    release.map(|release| now.saturating_duration_since(release))
+}
+
+/// The clipboard was just set: report `release-to-clipboard` when a quick
+/// release started it and the probe is on.
+pub fn clipboard_set() {
+    if !enabled() {
+        return;
+    }
+    if let Some(elapsed) = since_release(RELEASE.get().copied(), Instant::now()) {
+        emit("release-to-clipboard", "hud", elapsed);
+    }
+}
+
 /// Format one sample line.
 pub fn line(metric: &str, surface: &str, elapsed: Duration) -> String {
     format!(
@@ -187,6 +211,17 @@ impl OpenProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_to_clipboard_is_timed_from_the_quick_release() {
+        let release = Instant::now();
+        let later = release + Duration::from_millis(12);
+        assert_eq!(
+            since_release(Some(release), later),
+            Some(Duration::from_millis(12))
+        );
+        assert_eq!(since_release(None, later), None);
+    }
 
     const ALL: [InputKind; 8] = [
         InputKind::AreaDrag,

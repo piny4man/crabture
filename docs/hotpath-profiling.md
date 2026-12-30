@@ -65,6 +65,7 @@ stderr line per sample, `crabture-perf <metric> <surface> <ms>`, where
 | `hud-hover-input-to-present` | pointer motion onto or off a toolbar button | as above |
 | `hud-press-input-to-present` | a toolbar click that keeps the HUD open (mode, output, location, format) | as above |
 | `key-input-to-present` | a shortcut that keeps the HUD open (`Space`, mode and option keys, the selection arrows and typed size) | as above |
+| `release-to-clipboard` | the mouse release (or window click) that finishes a quick-mode capture (`quick=copy`) | the image handed to the background clipboard owner, after cropping and encoding |
 | `<kind>-input-unanswered` | an input no visible change answered | the next input, more than 50 ms later |
 
 Present time comes from `wp_presentation` feedback (stamped when the
