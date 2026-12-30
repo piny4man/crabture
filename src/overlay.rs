@@ -250,6 +250,35 @@ fn capture_full_screen_command(
     SessionCommand::CaptureFullScreen(FullScreenSelection { output_name }, preferences)
 }
 
+/// The command that ends an area drag on mouse release in quick mode, or
+/// `None` to keep the selection for the toolbar: quick mode is off, or
+/// `keep_flow` (Ctrl held on release) asks to adjust it first.
+pub(crate) fn quick_area_command(
+    rect: SelectionRect,
+    surface_size: (u32, u32),
+    output_name: Option<String>,
+    preferences: GraphicalPreferences,
+    keep_flow: bool,
+) -> Option<SessionCommand> {
+    preferences
+        .quick_release(keep_flow)
+        .map(|preferences| capture_area_command(rect, surface_size, output_name, preferences))
+}
+
+/// The preferences a window click captures with: quick mode's output, unless
+/// `keep_flow` keeps the toolbar's.
+pub(crate) fn window_click_preferences(
+    preferences: GraphicalPreferences,
+    keep_flow: bool,
+) -> GraphicalPreferences {
+    let Some(quick) = preferences.quick_release(keep_flow) else {
+        return preferences;
+    };
+    // The click finishes a quick capture: time it to the clipboard.
+    crate::perf::mark_release(std::time::Instant::now());
+    quick
+}
+
 pub(crate) fn capture_window_command(
     point: (u32, u32),
     surface_size: (u32, u32),
@@ -1282,6 +1311,19 @@ impl OverlayState {
     }
 
     /// Build the capture command from the active overlay's selection / target.
+    /// The capture a drawn release on overlay `idx` finishes at once in
+    /// quick mode, unless Ctrl is held to keep adjusting.
+    fn quick_command(&self, idx: usize) -> Option<SessionCommand> {
+        let ov = &self.overlays[idx];
+        quick_area_command(
+            ov.selection?,
+            ov.grid,
+            ov.output_name.clone(),
+            self.preferences,
+            self.modifiers.ctrl,
+        )
+    }
+
     fn capture_or_error_command(&self) -> SessionCommand {
         let Some(idx) = self.active_index() else {
             return SessionCommand::Capture;
@@ -2699,6 +2741,7 @@ impl KeyboardHandler for OverlayState {
         self.modifiers = KeyModifiers {
             shift: modifiers.shift,
             alt: modifiers.alt,
+            ctrl: modifiers.ctrl,
         };
     }
 }
@@ -2831,7 +2874,7 @@ impl PointerHandler for OverlayState {
                                     point,
                                     surface_size,
                                     output_name,
-                                    self.preferences,
+                                    window_click_preferences(self.preferences, self.modifiers.ctrl),
                                 ));
                                 self.exit = true;
                             }
@@ -2871,10 +2914,10 @@ impl PointerHandler for OverlayState {
                 }
                 PointerEventKind::Release { button, .. } => {
                     if button == 0x110 && self.overlays[idx].selecting {
+                        let drew = matches!(self.overlays[idx].area_drag, Some(AreaDrag::Drawing));
                         {
                             let ov = &mut self.overlays[idx];
-                            if matches!(ov.area_drag, Some(AreaDrag::Drawing))
-                                && let (Some((sx, sy)), Some((cx, cy))) = (ov.start, ov.current)
+                            if drew && let (Some((sx, sy)), Some((cx, cy))) = (ov.start, ov.current)
                             {
                                 let rect = clamp_selection_rect(
                                     selection_rect_from_drag((sx, sy), (cx, cy)),
@@ -2893,6 +2936,12 @@ impl PointerHandler for OverlayState {
                             let ov = &self.overlays[idx];
                             let result = (ov.selection, ov.grid, ov.output_name.clone());
                             self.selection_result = Some(result);
+                            self.exit = true;
+                        } else if let Some(command) =
+                            drew.then(|| self.quick_command(idx)).flatten()
+                        {
+                            crate::perf::mark_release(std::time::Instant::now());
+                            self.hud_result = Some(command);
                             self.exit = true;
                         } else {
                             self.redraw(idx, qh);
@@ -3109,6 +3158,68 @@ impl ProvidesRegistryState for OverlayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quick(quick: crate::session::QuickMode) -> GraphicalPreferences {
+        GraphicalPreferences {
+            output: OutputDestination::CopyAndSave,
+            quick,
+            ..GraphicalPreferences::default()
+        }
+    }
+
+    #[test]
+    fn a_quick_release_captures_the_area_with_quick_output() {
+        use crate::session::QuickMode;
+        let preferences = quick(QuickMode::Copy);
+        assert_eq!(
+            quick_area_command(
+                (10, 20, 30, 40),
+                (2880, 1800),
+                Some("eDP-1".to_string()),
+                preferences,
+                false
+            ),
+            Some(SessionCommand::CaptureArea(
+                AreaSelection {
+                    rect: (10, 20, 30, 40),
+                    surface_size: (2880, 1800),
+                    output_name: Some("eDP-1".to_string()),
+                },
+                GraphicalPreferences {
+                    output: OutputDestination::Clipboard,
+                    ..preferences
+                },
+            ))
+        );
+        // Ctrl on release, or quick mode off, keeps the selection.
+        let rect = (10, 20, 30, 40);
+        assert_eq!(
+            quick_area_command(rect, (2880, 1800), None, preferences, true),
+            None
+        );
+        assert_eq!(
+            quick_area_command(rect, (2880, 1800), None, quick(QuickMode::Off), false),
+            None
+        );
+    }
+
+    #[test]
+    fn a_quick_window_click_uses_quick_output() {
+        use crate::session::QuickMode;
+        let save = quick(QuickMode::Save);
+        assert_eq!(
+            window_click_preferences(save, false).output,
+            OutputDestination::Save
+        );
+        assert_eq!(
+            window_click_preferences(save, true).output,
+            OutputDestination::CopyAndSave
+        );
+        assert_eq!(
+            window_click_preferences(quick(QuickMode::Off), false).output,
+            OutputDestination::CopyAndSave
+        );
+    }
     use crate::session::{OutputDestination, SaveLocationChoice};
 
     #[test]
@@ -3420,6 +3531,7 @@ mod tests {
             mode: CaptureMode::Area,
             cursor: true,
             guides: false,
+            quick: crate::session::QuickMode::Off,
         };
         let expected_preferences = GraphicalPreferences {
             mode: CaptureMode::FullScreen,
@@ -3464,6 +3576,7 @@ mod tests {
             mode: CaptureMode::Area,
             cursor: false,
             guides: false,
+            quick: crate::session::QuickMode::Off,
         };
 
         assert_eq!(

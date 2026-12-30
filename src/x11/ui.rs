@@ -10,9 +10,10 @@ use crate::open::WindowRect;
 use crate::overlay::{
     AreaDrag, CLEAR_PIXEL, OverlayResult, SelectionRect, capture_window_command,
     clamp_selection_rect, confirmed_capture_command, drawn_selection_rect, hit_resize_handle,
-    mode_selection_command, move_selection_rect, point_in_rect, resize_selection_rect,
-    selection_outline, selection_rect_from_drag, shortcut_session_command,
-    window_highlight_outline, window_rect_at_point, window_target_crosshair,
+    mode_selection_command, move_selection_rect, point_in_rect, quick_area_command,
+    resize_selection_rect, selection_outline, selection_rect_from_drag, shortcut_session_command,
+    window_click_preferences, window_highlight_outline, window_rect_at_point,
+    window_target_crosshair,
 };
 use crate::render;
 use crate::scene::{Guides, Outline, Scene, Sprite};
@@ -354,7 +355,7 @@ impl<'a> Ui<'a> {
                     (point.0 as u32, point.1 as u32),
                     panel.size,
                     Some(panel.name.clone()),
-                    preferences,
+                    window_click_preferences(preferences, self.modifiers.ctrl),
                 )));
             }
             Some(preferences) if preferences.mode != CaptureMode::Area => {}
@@ -409,7 +410,7 @@ impl<'a> Ui<'a> {
                 panel.size,
             ));
         }
-        panel.area_drag = None;
+        let drew = matches!(panel.area_drag.take(), Some(AreaDrag::Drawing));
         if matches!(self.purpose, Purpose::Select) {
             self.outcome = Some(Outcome::Selected((
                 panel.selection,
@@ -418,8 +419,26 @@ impl<'a> Ui<'a> {
             )));
             return;
         }
+        if drew && let Some(command) = self.quick_command() {
+            crate::perf::mark_release(std::time::Instant::now());
+            self.outcome = Some(Outcome::Command(command));
+            return;
+        }
         // The pointer may have ended up on another monitor.
         self.pointer_moved(root);
+    }
+
+    /// The capture a release finishes at once in quick mode, unless Ctrl is
+    /// held to keep adjusting.
+    fn quick_command(&self) -> Option<SessionCommand> {
+        let panel = &self.panels[self.active];
+        quick_area_command(
+            panel.selection?,
+            panel.size,
+            Some(panel.name.clone()),
+            self.preferences()?,
+            self.modifiers.ctrl,
+        )
     }
 
     /// The modifiers held for the next key press.
@@ -1197,6 +1216,7 @@ mod tests {
         ui.set_modifiers(KeyModifiers {
             shift: true,
             alt: false,
+            ctrl: false,
         });
         ui.key_pressed(Keysym::Left);
         assert_eq!(selection_on(&ui, 0), Some((91, 101, 200, 150)));
@@ -1210,6 +1230,7 @@ mod tests {
         ui.set_modifiers(KeyModifiers {
             shift: false,
             alt: true,
+            ctrl: false,
         });
         ui.key_pressed(Keysym::Right);
         ui.key_pressed(Keysym::Up);
@@ -1294,6 +1315,7 @@ mod tests {
         ui.set_modifiers(KeyModifiers {
             shift: false,
             alt: true,
+            ctrl: false,
         });
         ui.key_pressed(Keysym::Right);
         assert_ne!(
@@ -1325,6 +1347,7 @@ mod tests {
     const SHIFT: KeyModifiers = KeyModifiers {
         shift: true,
         alt: false,
+        ctrl: false,
     };
 
     #[test]
@@ -1352,6 +1375,90 @@ mod tests {
             ui(Purpose::Hud(prefs(CaptureMode::Window))).with_last_region(Some(last("DP-1")));
         ui.key_pressed(Keysym::r);
         assert_eq!(selection_on(&ui, 0), None);
+    }
+
+    const CTRL: KeyModifiers = KeyModifiers {
+        shift: false,
+        alt: false,
+        ctrl: true,
+    };
+
+    fn quick_hud(mode: CaptureMode, quick: crate::session::QuickMode) -> Ui<'static> {
+        ui(Purpose::Hud(GraphicalPreferences {
+            output: crate::session::OutputDestination::Save,
+            quick,
+            ..prefs(mode)
+        }))
+    }
+
+    #[test]
+    fn a_quick_release_captures_the_area_at_once() {
+        use crate::session::{OutputDestination, QuickMode};
+        let mut ui = quick_hud(CaptureMode::Area, QuickMode::Copy);
+        drag(&mut ui, (1100, 100), (1300, 250));
+        assert_eq!(
+            ui.into_outcome(),
+            Outcome::Command(SessionCommand::CaptureArea(
+                AreaSelection {
+                    rect: (100, 100, 200, 150),
+                    surface_size: (1000, 800),
+                    output_name: Some("DP-2".to_string()),
+                },
+                GraphicalPreferences {
+                    output: OutputDestination::Clipboard,
+                    quick: QuickMode::Copy,
+                    ..prefs(CaptureMode::Area)
+                },
+            ))
+        );
+    }
+
+    #[test]
+    fn ctrl_on_release_keeps_the_selection_to_adjust() {
+        let mut ui = quick_hud(CaptureMode::Area, crate::session::QuickMode::Copy);
+        ui.set_modifiers(CTRL);
+        drag(&mut ui, (100, 100), (300, 250));
+        assert_eq!(ui.outcome(), None);
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 200, 150)));
+    }
+
+    #[test]
+    fn quick_mode_off_keeps_the_selection() {
+        let mut ui = quick_hud(CaptureMode::Area, crate::session::QuickMode::Off);
+        drag(&mut ui, (100, 100), (300, 250));
+        assert_eq!(ui.outcome(), None);
+    }
+
+    #[test]
+    fn moving_a_selection_in_quick_mode_does_not_capture() {
+        let mut ui = quick_hud(CaptureMode::Area, crate::session::QuickMode::Copy)
+            .with_last_region(Some(last("DP-1")));
+        ui.key_pressed(Keysym::r);
+        drag(&mut ui, (300, 300), (350, 320));
+        assert_eq!(ui.outcome(), None);
+        assert_eq!(selection_on(&ui, 0), Some((250, 220, 400, 200)));
+    }
+
+    #[test]
+    fn a_quick_window_click_uses_quick_output() {
+        use crate::session::{OutputDestination, QuickMode};
+        let mut ui = quick_hud(CaptureMode::Window, QuickMode::Save);
+        ui.set_modifiers(KeyModifiers::default());
+        ui.button_pressed(LEFT_BUTTON, (1150, 100));
+        let Outcome::Command(SessionCommand::CaptureWindow(_, preferences)) = ui.into_outcome()
+        else {
+            panic!("a window click captures");
+        };
+        assert_eq!(preferences.output, OutputDestination::Save);
+
+        let mut ui = quick_hud(CaptureMode::Window, QuickMode::Copy);
+        ui.set_modifiers(CTRL);
+        ui.button_pressed(LEFT_BUTTON, (1150, 100));
+        let Outcome::Command(SessionCommand::CaptureWindow(_, preferences)) = ui.into_outcome()
+        else {
+            panic!("a window click captures");
+        };
+        assert_eq!(preferences.output, OutputDestination::Save);
     }
 
     #[test]

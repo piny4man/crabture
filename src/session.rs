@@ -123,6 +123,52 @@ pub struct GraphicalPreferences {
     /// Whether crosshair guides cross every output through the pointer
     /// while selecting an area (`g`).
     pub guides: bool,
+    /// Whether releasing the mouse finishes the capture at once.
+    pub quick: QuickMode,
+}
+
+/// Quick mode: what a mouse release does when it ends the capture by itself,
+/// with no toolbar step.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QuickMode {
+    #[default]
+    Off,
+    Copy,
+    Save,
+}
+
+impl QuickMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Copy => "copy",
+            Self::Save => "save",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "copy" => Some(Self::Copy),
+            "save" => Some(Self::Save),
+            _ => None,
+        }
+    }
+}
+
+impl GraphicalPreferences {
+    /// The preferences a mouse release finishes the capture with, or `None`
+    /// for the normal flow: quick mode is off, or `keep_flow` (the modifier
+    /// held on release) asks to adjust first.
+    pub fn quick_release(self, keep_flow: bool) -> Option<Self> {
+        let output = match self.quick {
+            _ if keep_flow => return None,
+            QuickMode::Off => return None,
+            QuickMode::Copy => OutputDestination::Clipboard,
+            QuickMode::Save => OutputDestination::Save,
+        };
+        Some(Self { output, ..self })
+    }
 }
 
 impl Default for GraphicalPreferences {
@@ -134,6 +180,7 @@ impl Default for GraphicalPreferences {
             mode: CaptureMode::Area,
             cursor: false,
             guides: false,
+            quick: QuickMode::Off,
         }
     }
 }
@@ -291,6 +338,55 @@ mod tests {
                 "Cancel",
             ]
         );
+    }
+
+    #[test]
+    fn quick_mode_finishes_a_release_with_its_own_output() {
+        let preferences = GraphicalPreferences {
+            output: OutputDestination::CopyAndSave,
+            ..GraphicalPreferences::default()
+        };
+        assert_eq!(preferences.quick_release(false), None);
+
+        let copy = GraphicalPreferences {
+            quick: QuickMode::Copy,
+            ..preferences
+        };
+        assert_eq!(
+            copy.quick_release(false),
+            Some(GraphicalPreferences {
+                output: OutputDestination::Clipboard,
+                ..copy
+            })
+        );
+        let save = GraphicalPreferences {
+            quick: QuickMode::Save,
+            ..preferences
+        };
+        assert_eq!(
+            save.quick_release(false),
+            Some(GraphicalPreferences {
+                output: OutputDestination::Save,
+                ..save
+            })
+        );
+    }
+
+    #[test]
+    fn the_modifier_on_release_keeps_the_normal_flow() {
+        let quick = GraphicalPreferences {
+            quick: QuickMode::Copy,
+            ..GraphicalPreferences::default()
+        };
+        assert_eq!(quick.quick_release(true), None);
+    }
+
+    #[test]
+    fn quick_mode_names_round_trip() {
+        for mode in [QuickMode::Off, QuickMode::Copy, QuickMode::Save] {
+            assert_eq!(QuickMode::from_str(mode.as_str()), Some(mode));
+        }
+        assert_eq!(QuickMode::from_str("fast"), None);
     }
 
     #[test]

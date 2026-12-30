@@ -35,7 +35,8 @@ use open::{CaptureSignal, OpenGate};
 use selection::LastRegion;
 use session::{
     AreaSelection, CaptureSession, FullScreenSelection, GraphicalFormat, GraphicalPreferences,
-    OutputDestination, SaveLocationChoice, SessionCommand, SessionOutcome, WindowSelection,
+    OutputDestination, QuickMode, SaveLocationChoice, SessionCommand, SessionOutcome,
+    WindowSelection,
 };
 use x11::{Outcome, Purpose, X11};
 
@@ -459,9 +460,13 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
     let (command, shown) = hud.context("graphical UI failed")?;
     remember_toggles(preferences, shown);
 
-    finish_graphical_session(&mut session, command, &snapshots, |selection| {
-        selected_window_image(&snapshots, selection)
-    })
+    finish_graphical_session(
+        &mut session,
+        command,
+        Some(shown),
+        &snapshots,
+        |selection| selected_window_image(&snapshots, selection),
+    )
 }
 
 /// The graphical UI on X11.  The overlay shows the frozen screen itself, so
@@ -486,8 +491,20 @@ fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
     let Outcome::Command(command) = outcome else {
         return Ok(());
     };
-    finish_graphical_session(&mut session, command, &snapshots, |selection| {
+    finish_graphical_session(&mut session, command, shown, &snapshots, |selection| {
         x11_window_image(&snapshots, &window_rects, selection)
+    })
+}
+
+/// The preferences to store after a capture: the capture's, except for the
+/// output the toolbar showed, which a quick capture overrode for itself only.
+fn stored_preferences(
+    captured: GraphicalPreferences,
+    shown: Option<GraphicalPreferences>,
+) -> GraphicalPreferences {
+    shown.map_or(captured, |shown| GraphicalPreferences {
+        output: shown.output,
+        ..captured
     })
 }
 
@@ -503,6 +520,7 @@ fn remember_toggles(loaded: GraphicalPreferences, shown: GraphicalPreferences) {
 fn finish_graphical_session(
     session: &mut CaptureSession,
     command: SessionCommand,
+    shown: Option<GraphicalPreferences>,
     snapshots: &[OutputSnapshot],
     window_image: impl FnOnce(&WindowSelection) -> Result<image::RgbaImage>,
 ) -> Result<()> {
@@ -510,18 +528,18 @@ fn finish_graphical_session(
         SessionOutcome::Continue => Ok(()),
         SessionOutcome::Cancelled => Ok(()),
         SessionOutcome::CaptureArea(selection, preferences) => {
-            save_graphical_preferences(&preferences).ok();
+            save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = selected_area_image(snapshots, &selection)?;
             remember_last_region(&selection);
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureWindow(selection, preferences) => {
-            save_graphical_preferences(&preferences).ok();
+            save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = window_image(&selection)?;
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureFullScreen(selection, preferences) => {
-            save_graphical_preferences(&preferences).ok();
+            save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = selected_full_screen_image(snapshots, &selection)?;
             save_graphical_capture(img, preferences)
         }
@@ -624,7 +642,7 @@ fn save_graphical_preferences(preferences: &GraphicalPreferences) -> Result<()> 
 
 fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String {
     format!(
-        "output={}\nformat={}\nlocation={}\nmode={}\ncursor={}\nguides={}\n",
+        "output={}\nformat={}\nlocation={}\nmode={}\ncursor={}\nguides={}\nquick={}\n",
         preferences.output.as_str(),
         preferences.format.as_str(),
         preferences.location.as_str(),
@@ -635,6 +653,7 @@ fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String
         },
         preferences.cursor,
         preferences.guides,
+        preferences.quick.as_str(),
     )
 }
 
@@ -657,6 +676,7 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
             }
             "cursor" => preferences.cursor = value.trim().parse().ok()?,
             "guides" => preferences.guides = value.trim().parse().ok()?,
+            "quick" => preferences.quick = QuickMode::from_str(value.trim())?,
             _ => return None,
         }
     }
@@ -1790,6 +1810,7 @@ fn save_screenshot(
     match how {
         SaveHow::Copy => {
             copy_to_clipboard(img)?;
+            perf::clipboard_set();
             notify("Screenshot copied", "Image copied to clipboard");
         }
         SaveHow::Save => {
@@ -1798,6 +1819,7 @@ fn save_screenshot(
         }
         SaveHow::CopyAndSave => {
             copy_to_clipboard(img)?;
+            perf::clipboard_set();
             let path = save_to_file(img, shot_dir, format)?;
             notify(
                 "Screenshot saved & copied",
@@ -2817,6 +2839,7 @@ mod tests {
                     mode: crate::session::CaptureMode::Area,
                     cursor: false,
                     guides: false,
+                    quick: QuickMode::Off,
                 };
 
                 assert_eq!(graphical_save_plan(preferences), (how, format.as_str()));
@@ -2833,6 +2856,7 @@ mod tests {
             mode: crate::session::CaptureMode::Window,
             cursor: true,
             guides: true,
+            quick: QuickMode::Save,
         };
 
         assert_eq!(
@@ -2887,6 +2911,45 @@ mod tests {
             ),
             Some(GraphicalPreferences::default())
         );
+    }
+
+    #[test]
+    fn the_quick_preference_is_stored_and_defaults_to_off() {
+        let shown = GraphicalPreferences {
+            quick: QuickMode::Copy,
+            ..GraphicalPreferences::default()
+        };
+        assert!(serialize_graphical_preferences(&shown).contains("quick=copy\n"));
+        assert_eq!(
+            parse_graphical_preferences(&serialize_graphical_preferences(&shown)),
+            Some(shown)
+        );
+        // Files written before the option keep working, with quick mode off.
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\ncursor=false\nguides=false\n"
+            ),
+            Some(GraphicalPreferences::default())
+        );
+        assert_eq!(
+            parse_graphical_preferences(
+                "output=clipboard\nformat=png\nlocation=screenshots\nmode=area\nquick=fast\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_quick_capture_keeps_the_toolbar_output_for_next_time() {
+        let shown = GraphicalPreferences {
+            output: OutputDestination::CopyAndSave,
+            quick: QuickMode::Copy,
+            ..GraphicalPreferences::default()
+        };
+        let captured = shown.quick_release(false).unwrap();
+        assert_eq!(stored_preferences(captured, Some(shown)), shown);
+        // Without the toolbar's state, the capture's own preferences are kept.
+        assert_eq!(stored_preferences(captured, None), captured);
     }
 
     #[test]
