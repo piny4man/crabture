@@ -539,6 +539,103 @@ impl Shape {
         }
     }
 
+    /// Where its handles sit when it is selected: the corners and the
+    /// middles of the sides of a box or ellipse, the ends of a line or
+    /// arrow.  A freehand stroke has none.
+    pub fn handles(&self) -> Vec<(Handle, (i32, i32))> {
+        match &self.kind {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } => {
+                let (x0, y0, x1, y1) = self.extent();
+                let at = |side: Option<bool>, lo: i32, hi: i32| match side {
+                    Some(false) => lo,
+                    Some(true) => hi,
+                    None => (lo + hi) / 2,
+                };
+                let sides = [Some(false), None, Some(true)];
+                sides
+                    .into_iter()
+                    .flat_map(|hy| sides.into_iter().map(move |hx| (hx, hy)))
+                    .filter(|&(hx, hy)| hx.is_some() || hy.is_some())
+                    .map(|(hx, hy)| (Handle::Side(hx, hy), (at(hx, x0, x1), at(hy, y0, y1))))
+                    .collect()
+            }
+            ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => {
+                vec![(Handle::End(false), *a), (Handle::End(true), *b)]
+            }
+            ShapeKind::Pen { .. } | ShapeKind::Marker { .. } => Vec::new(),
+        }
+    }
+
+    /// The shape with `handle` dragged to `point`.  With `constrain` a
+    /// corner keeps the box square and an end snaps to 45°, both from the
+    /// corner or end that stays put.
+    fn resized(
+        &self,
+        handle: Handle,
+        point: (i32, i32),
+        constrain: bool,
+        crop: (u32, u32),
+    ) -> Shape {
+        let (color, width) = (self.color, self.width);
+        match (&self.kind, handle) {
+            (
+                ShapeKind::Rect { fill, .. } | ShapeKind::Ellipse { fill, .. },
+                Handle::Side(hx, hy),
+            ) => {
+                let (x0, y0, x1, y1) = self.extent();
+                let anchor = (
+                    if hx == Some(false) { x1 } else { x0 },
+                    if hy == Some(false) { y1 } else { y0 },
+                );
+                let point = match (hx, hy) {
+                    (Some(_), Some(_)) if constrain => square(anchor, point, crop),
+                    _ => point,
+                };
+                let far = (
+                    if hx.is_some() { point.0 } else { x1 },
+                    if hy.is_some() { point.1 } else { y1 },
+                );
+                let make = match self.kind {
+                    ShapeKind::Rect { .. } => Shape::rect,
+                    _ => Shape::ellipse,
+                };
+                make(anchor, far, color, width).filled(*fill)
+            }
+            (ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b }, Handle::End(end)) => {
+                let anchor = if end { *a } else { *b };
+                let point = if constrain {
+                    snap45(anchor, point, crop)
+                } else {
+                    point
+                };
+                let (a, b) = if end {
+                    (anchor, point)
+                } else {
+                    (point, anchor)
+                };
+                match self.kind {
+                    ShapeKind::Line { .. } => Shape::line(a, b, color, width),
+                    _ => Shape::arrow(a, b, color, width),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether a press at `point` grabs the shape once it is selected:
+    /// anywhere in its frame for a box, an ellipse or a freehand stroke,
+    /// on its stroke for a line or an arrow.
+    fn grabs(&self, point: (i32, i32), tolerance: i32) -> bool {
+        match self.kind {
+            ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => self.hit(point, tolerance),
+            _ => {
+                let (x0, y0, x1, y1) = self.extent();
+                let t = tolerance + self.width as i32 / 2;
+                (x0 - t..=x1 + t).contains(&point.0) && (y0 - t..=y1 + t).contains(&point.1)
+            }
+        }
+    }
+
     /// The shape moved by `(dx, dy)`.
     pub fn translated(&self, dx: i32, dy: i32) -> Shape {
         let at = |(x, y): (i32, i32)| (x + dx, y + dy);
@@ -860,6 +957,23 @@ enum Drag {
     /// Moving the selected shape, which was `original` when the pointer was
     /// pressed at `start`.
     Moving { original: Shape, start: (i32, i32) },
+    /// Dragging `handle` of the selected shape, which was `original` when
+    /// it was pressed; the pointer is at `at`.
+    Resizing {
+        original: Shape,
+        handle: Handle,
+        at: (i32, i32),
+    },
+}
+
+/// What a handle on the selected shape's frame drags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Handle {
+    /// A corner or the middle of a side of a box or ellipse: for each axis,
+    /// the near (`false`) or far (`true`) side it moves, or none.
+    Side(Option<bool>, Option<bool>),
+    /// The start (`false`) or end (`true`) of a line or arrow.
+    End(bool),
 }
 
 /// The shapes on one confirmed area, with their undo and redo history.
@@ -1017,7 +1131,48 @@ impl Editor {
         }
     }
 
-    /// A press at `point`: grab the shape under it to move it, or else start
+    /// The handle of the selected shape nearest `point`, within the grab
+    /// tolerance.
+    fn handle_at(&self, point: (i32, i32)) -> Option<Handle> {
+        let shape = self.shapes.get(self.selected?)?;
+        shape
+            .handles()
+            .into_iter()
+            .map(|(handle, (x, y))| (handle, (x - point.0).abs().max((y - point.1).abs())))
+            .filter(|&(_, d)| d <= self.tolerance)
+            .min_by_key(|&(_, d)| d)
+            .map(|(handle, _)| handle)
+    }
+
+    /// The selected shape's frame and handles, in crop pixels, kept on its
+    /// bounds: what to repaint when it is selected, moved or let go.
+    fn frame_damage(&self, shape: &Shape) -> Vec<Rect> {
+        let b = shape.bounds();
+        let edge = |x0: usize, y0: usize, x1: usize, y1: usize| Rect::new(x0, y0, x1, y1);
+        let mut rects = vec![
+            edge(b.x0, b.y0, b.x1, b.y0 + 1),
+            edge(b.x0, b.y1.saturating_sub(1), b.x1, b.y1),
+            edge(b.x0, b.y0, b.x0 + 1, b.y1),
+            edge(b.x1.saturating_sub(1), b.y0, b.x1, b.y1),
+        ];
+        rects.extend(
+            shape
+                .handles()
+                .into_iter()
+                .map(|(_, p)| self.handle_rect(shape, p)),
+        );
+        rects
+    }
+
+    /// The square drawn for a handle at `point`, kept on the shape's bounds.
+    fn handle_rect(&self, shape: &Shape, (x, y): (i32, i32)) -> Rect {
+        let r = (self.tolerance / 2).max(2);
+        let c = |v: i32| v.max(0) as usize;
+        Rect::new(c(x - r), c(y - r), c(x + r + 1), c(y + r + 1)).intersect(&shape.bounds())
+    }
+
+    /// A press at `point`: drag a handle of the selected shape, grab the
+    /// selected shape or the one under the pointer to move it, or else start
     /// drawing a new one there.
     pub fn press(&mut self, point: (i32, i32)) {
         if self.drag.is_some() {
@@ -1025,7 +1180,18 @@ impl Editor {
         }
         let point = self.clamp_point(point);
         self.pending = Some(self.shapes.clone());
-        match self.shape_at(point) {
+        if let (Some(index), Some(handle)) = (self.selected, self.handle_at(point)) {
+            self.drag = Some(Drag::Resizing {
+                original: self.shapes[index].clone(),
+                handle,
+                at: point,
+            });
+            return;
+        }
+        let selected = self
+            .selected
+            .filter(|&i| self.shapes[i].grabs(point, self.tolerance));
+        match selected.or_else(|| self.shape_at(point)) {
             Some(index) => {
                 self.select(Some(index));
                 self.drag = Some(Drag::Moving {
@@ -1078,11 +1244,30 @@ impl Editor {
                 let (dx, dy) = original.clamp_delta(delta, self.crop);
                 (index, original.translated(dx, dy))
             }
+            Some(Drag::Resizing {
+                original,
+                handle,
+                at,
+            }) => {
+                let Some(index) = self.selected else {
+                    return;
+                };
+                *at = point;
+                (
+                    index,
+                    original.resized(*handle, point, self.constrain, self.crop),
+                )
+            }
         };
         if self.shapes[index] != shape {
             let old = std::mem::replace(&mut self.shapes[index], shape);
-            let new = self.shapes[index].damage();
-            self.changed(old.damage().into_iter().chain(new));
+            let mut rects = old.damage();
+            rects.extend(self.shapes[index].damage());
+            if self.selected == Some(index) {
+                rects.extend(self.frame_damage(&old));
+                rects.extend(self.frame_damage(&self.shapes[index]));
+            }
+            self.changed(rects);
         }
     }
 
@@ -1092,13 +1277,15 @@ impl Editor {
             return;
         }
         self.constrain = on;
-        if let Some(Drag::Drawing { at, .. }) = self.drag {
+        if let Some(Drag::Drawing { at, .. } | Drag::Resizing { at, .. }) = self.drag {
             self.motion(at);
         }
     }
 
     /// The press ended at `point`.  A shape too small to see is dropped; a
-    /// shape that did not move leaves no step to undo.
+    /// shape that did not move leaves no step to undo.  A new box, ellipse,
+    /// line or arrow stays selected, to move or resize at once; a freehand
+    /// stroke does not, so the next one can start on top of it.
     pub fn release(&mut self, point: (i32, i32)) {
         self.motion(point);
         let (Some(drag), Some(before)) = (self.drag.take(), self.pending.take()) else {
@@ -1112,9 +1299,15 @@ impl Editor {
                     self.changed(damage);
                     false
                 }
-                _ => true,
+                Some(shape) => {
+                    if !matches!(shape.kind, ShapeKind::Pen { .. } | ShapeKind::Marker { .. }) {
+                        self.select(Some(self.shapes.len() - 1));
+                    }
+                    true
+                }
+                None => true,
             },
-            Drag::Moving { .. } => before != self.shapes,
+            Drag::Moving { .. } | Drag::Resizing { .. } => before != self.shapes,
         };
         if keep {
             self.undo.push(before);
@@ -1224,7 +1417,7 @@ impl Editor {
             .into_iter()
             .flatten()
             .filter_map(|i| self.shapes.get(i))
-            .map(Shape::bounds)
+            .flat_map(|shape| self.frame_damage(shape))
             .collect::<Vec<_>>();
         self.selected = index;
         self.changed(frames);
@@ -1331,6 +1524,19 @@ impl Editor {
                 }
                 for y in edge.y0..edge.y1 {
                     pixels[y * width + edge.x0..y * width + edge.x1].fill(accent);
+                }
+            }
+            for (_, point) in shape.handles() {
+                let square = self.handle_rect(shape, point);
+                if square.is_empty() {
+                    continue;
+                }
+                let square = to_buffer(square, annotations).intersect(&region);
+                if square.is_empty() {
+                    continue;
+                }
+                for y in square.y0..square.y1 {
+                    pixels[y * width + square.x0..y * width + square.x1].fill(accent);
                 }
             }
         }
@@ -1540,10 +1746,10 @@ mod tests {
     fn a_shape_is_selected_moved_and_deleted() {
         let mut editor = editor();
         draw(&mut editor, (10, 10), (100, 80));
-        editor.press((10, 40));
+        editor.press((10, 25));
         assert_eq!(editor.selected(), Some(0));
-        editor.motion((30, 50));
-        editor.release((40, 60));
+        editor.motion((30, 35));
+        editor.release((40, 45));
         assert_eq!(
             editor.shapes()[0],
             Shape::rect((40, 30), (130, 100), RED, 4)
@@ -1568,6 +1774,154 @@ mod tests {
         assert!(!editor.apply(EditCommand::Delete));
         assert!(editor.apply(EditCommand::Undo));
         assert_eq!(editor.shapes().len(), 1);
+    }
+
+    #[test]
+    fn a_drawn_box_or_line_stays_selected_and_a_stroke_does_not() {
+        for tool in Tool::ALL {
+            let mut editor = editor();
+            editor.apply(EditCommand::Tool(tool));
+            draw(&mut editor, (50, 50), (150, 120));
+            let freehand = matches!(tool, Tool::Pen | Tool::Marker);
+            assert_eq!(editor.selected(), (!freehand).then_some(0), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_inside_the_selected_shape_moves_it() {
+        let mut editor = editor();
+        draw(&mut editor, (10, 10), (100, 80));
+        editor.press((55, 45));
+        editor.release((75, 55));
+        assert_eq!(editor.shapes(), &[Shape::rect((30, 20), (120, 90), RED, 4)]);
+        // A click on nothing lets go of it; inside a box that is not
+        // selected, a press draws a new one.
+        editor.press((300, 250));
+        editor.release((300, 250));
+        assert_eq!(editor.selected(), None);
+        editor.press((75, 55));
+        editor.release((95, 65));
+        assert_eq!(editor.shapes().len(), 2);
+    }
+
+    #[test]
+    fn a_selected_stroke_is_grabbed_anywhere_in_its_frame() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Pen));
+        draw(&mut editor, (10, 10), (100, 100));
+        let stroke = editor.shapes()[0].clone();
+        editor.press((55, 55));
+        editor.release((55, 55));
+        assert_eq!(editor.selected(), Some(0));
+        editor.press((90, 20));
+        editor.release((100, 30));
+        assert_eq!(editor.shapes(), &[stroke.translated(10, 10)]);
+    }
+
+    #[test]
+    fn the_selected_box_resizes_from_its_handles() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Ellipse));
+        draw(&mut editor, (10, 10), (100, 80));
+        // A corner.
+        editor.press((100, 80));
+        editor.release((150, 120));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((10, 10), (150, 120), RED, 4)
+        );
+        // The middle of a side moves that side only.
+        editor.press((10, 65));
+        editor.release((40, 0));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((40, 10), (150, 120), RED, 4)
+        );
+        // Past the other side it turns over.
+        editor.press((40, 10));
+        editor.release((200, 150));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((150, 120), (200, 150), RED, 4)
+        );
+        assert_eq!(editor.selected(), Some(0));
+        // Shift keeps a corner square.
+        editor.press((200, 150));
+        editor.set_constrain(true);
+        editor.release((260, 170));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((150, 120), (260, 230), RED, 4)
+        );
+        // Each resize is one step.
+        for _ in 0..4 {
+            assert!(editor.undo());
+        }
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((10, 10), (100, 80), RED, 4)
+        );
+    }
+
+    #[test]
+    fn a_selected_line_moves_each_end_on_its_own() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Arrow));
+        draw(&mut editor, (20, 20), (200, 100));
+        editor.press((200, 100));
+        editor.release((250, 150));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::arrow((20, 20), (250, 150), RED, 4)
+        );
+        editor.press((20, 20));
+        editor.release((0, 0));
+        assert_eq!(editor.shapes()[0], Shape::arrow((0, 0), (250, 150), RED, 4));
+        // The middle of it still moves it whole.
+        editor.press((125, 75));
+        editor.release((135, 75));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::arrow((10, 0), (260, 150), RED, 4)
+        );
+    }
+
+    #[test]
+    fn moving_or_resizing_the_selected_shape_repaints_its_frame_and_handles() {
+        let (w, h) = (400usize, 300usize);
+        let accent = 0xff0a_84ff;
+        let annotations = |editor: &Editor| Annotations {
+            rect: Rect::new(0, 0, w, h),
+            crop: (w as u32, h as u32),
+            revision: editor.revision(),
+        };
+        let full = |editor: &Editor| {
+            let mut px = vec![0u32; w * h];
+            let a = annotations(editor);
+            editor.draw(&mut px, w, h, &a, a.rect, accent);
+            px
+        };
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Ellipse));
+        draw(&mut editor, (50, 50), (250, 200));
+        for (from, to) in [((150, 125), (190, 150)), ((290, 225), (330, 280))] {
+            let mut px = full(&editor);
+            let rev = editor.revision();
+            editor.press(from);
+            editor.motion(to);
+            let a = annotations(&editor);
+            for rect in editor.damage_since(rev).unwrap() {
+                let rect = to_buffer(rect, &a);
+                for y in rect.y0..rect.y1 {
+                    px[y * w + rect.x0..y * w + rect.x1].fill(0);
+                }
+                editor.draw(&mut px, w, h, &a, rect, accent);
+            }
+            let want = full(&editor);
+            let stale = (0..w * h).filter(|&i| px[i] != want[i]).count();
+            assert_eq!(stale, 0, "{from:?} -> {to:?}");
+            editor.release(to);
+        }
     }
 
     #[test]
@@ -1661,15 +2015,15 @@ mod tests {
         assert_eq!(editor.damage_since(drawn), Some(Vec::new()));
 
         // Moving damages where the shape was and where it is.
-        editor.press((10, 40));
+        editor.press((10, 25));
         let grabbed = editor.revision();
-        editor.motion((20, 40));
+        editor.motion((20, 25));
         let moved = Shape::rect((20, 10), (110, 80), RED, 4);
         let damage = editor.damage_since(grabbed).unwrap();
         for band in first.damage().into_iter().chain(moved.damage()) {
             assert!(damage.contains(&band), "{band:?} missing");
         }
-        editor.release((20, 40));
+        editor.release((20, 25));
 
         // Undo damages what it took back.
         let before = editor.revision();

@@ -2374,7 +2374,7 @@ pub(crate) fn output_guides(
 }
 
 /// How far from a shape's stroke a press still grabs it, in logical pixels.
-const GRAB_TOLERANCE: f64 = 6.0;
+const GRAB_TOLERANCE: f64 = 8.0;
 
 /// The editor's grab tolerance in grid pixels, for a `grid_w`-wide grid on a
 /// `surface_w`-wide surface: as easy to grab at any scale.
@@ -4262,11 +4262,11 @@ mod tests {
     }
 
     #[test]
-    fn the_grab_tolerance_is_six_logical_pixels_on_the_grid() {
-        assert_eq!(editor_tolerance(1920, 1920), 6);
-        assert_eq!(editor_tolerance(3840, 1920), 12);
-        assert_eq!(editor_tolerance(2880, 1920), 9);
-        assert_eq!(editor_tolerance(0, 0), 6);
+    fn the_grab_tolerance_is_eight_logical_pixels_on_the_grid() {
+        assert_eq!(editor_tolerance(1920, 1920), 8);
+        assert_eq!(editor_tolerance(3840, 1920), 16);
+        assert_eq!(editor_tolerance(2880, 1920), 12);
+        assert_eq!(editor_tolerance(0, 0), 8);
     }
 
     #[test]

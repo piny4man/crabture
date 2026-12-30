@@ -31,7 +31,7 @@ const WHEEL_UP: u8 = 4;
 const WHEEL_DOWN: u8 = 5;
 
 /// How near a stroke a click grabs it, in logical pixels.
-const GRAB_TOLERANCE: i32 = 6;
+const GRAB_TOLERANCE: i32 = 8;
 
 /// What the overlay is open for.
 #[derive(Clone, Copy, Debug)]
