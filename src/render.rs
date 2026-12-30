@@ -51,8 +51,6 @@ const RETURN_STROKE: f32 = 1.4;
 const BTN_RADIUS: f32 = 9.0;
 const PANEL_RADIUS: f32 = 13.0;
 
-const PANEL_H: f32 = BTN_H + 2.0 * PANEL_PAD_Y;
-
 const AREA_SVG: &[u8] = include_bytes!("../assets/area.svg");
 const WINDOW_SVG: &[u8] = include_bytes!("../assets/window.svg");
 const FULLSCREEN_SVG: &[u8] = include_bytes!("../assets/fullscreen.svg");
@@ -401,31 +399,79 @@ pub fn editor_toolbar_layout(
 }
 
 /// Lay `specs` out left to right, centred along the bottom of the surface.
+/// A row too wide for the surface wraps onto more, stacked up from the
+/// bottom and each centred: between groups where it can, else between the
+/// buttons of a group too wide for a row of its own.
 fn place(specs: Vec<Spec>, surface_w: usize, surface_h: usize) -> Vec<ToolButton> {
     let gap = |a: u8, b: u8| if a == b { BTN_GAP } else { GROUP_GAP };
-    let total: f32 = specs.iter().map(|s| s.1).sum::<f32>()
-        + specs.windows(2).map(|p| gap(p[0].2, p[1].2)).sum::<f32>();
+    let room = surface_w as f32 - 2.0 * (EDGE_MARGIN + PANEL_PAD_X);
+    let rows = wrap(&specs, room);
 
-    let start_x = ((surface_w as f32 - total) / 2.0).max(PANEL_PAD_X + 2.0);
+    let width = |row: &[Spec]| {
+        row.iter().map(|s| s.1).sum::<f32>()
+            + row.windows(2).map(|p| gap(p[0].2, p[1].2)).sum::<f32>()
+    };
+    // Rows split between groups leave room for a separator between them.
+    let row_gaps: Vec<f32> = rows
+        .windows(2)
+        .map(|p| gap(p[0].last().map_or(0, |s| s.2), p[1][0].2))
+        .collect();
+    let height = rows.len() as f32 * BTN_H + row_gaps.iter().sum::<f32>();
     let panel_bottom = surface_h as f32 - EDGE_MARGIN;
-    let btn_y = panel_bottom - PANEL_H + PANEL_PAD_Y;
+    let mut y = panel_bottom - PANEL_PAD_Y - height;
 
-    let groups: Vec<u8> = specs.iter().map(|s| s.2).collect();
     let mut buttons = Vec::with_capacity(specs.len());
-    let mut x = start_x;
-    for (i, (kind, w, group, command)) in specs.into_iter().enumerate() {
-        buttons.push(ToolButton {
-            rect: (x, btn_y, w, BTN_H),
-            command,
-            kind,
-            group,
-        });
-        x += w;
-        if let Some(&next) = groups.get(i + 1) {
-            x += gap(group, next);
+    for (r, row) in rows.iter().enumerate() {
+        let mut x = ((surface_w as f32 - width(row)) / 2.0).max(PANEL_PAD_X + 2.0);
+        for (i, (kind, w, group, command)) in row.iter().cloned().enumerate() {
+            buttons.push(ToolButton {
+                rect: (x, y, w, BTN_H),
+                command,
+                kind,
+                group,
+            });
+            x += w;
+            if let Some(next) = row.get(i + 1) {
+                x += gap(group, next.2);
+            }
         }
+        y += BTN_H + row_gaps.get(r).copied().unwrap_or(0.0);
     }
     buttons
+}
+
+/// `specs` split into rows at most `room` wide: a group goes on the row
+/// with the one before it when it fits, else starts a row; one wider than a
+/// row of its own splits between its buttons.  A button wider than `room`
+/// still gets a row.
+fn wrap(specs: &[Spec], room: f32) -> Vec<Vec<Spec>> {
+    let mut rows: Vec<Vec<Spec>> = vec![Vec::new()];
+    let mut used = 0.0;
+    for group in specs.chunk_by(|a, b| a.2 == b.2) {
+        let span =
+            group.iter().map(|s| s.1).sum::<f32>() + BTN_GAP * group.len().saturating_sub(1) as f32;
+        let row = rows.last_mut().expect("a row");
+        if !row.is_empty() && used + GROUP_GAP + span > room {
+            rows.push(Vec::new());
+            used = 0.0;
+        }
+        for spec in group {
+            let row = rows.last_mut().expect("a row");
+            let gap = match row.last() {
+                None => 0.0,
+                Some(last) if last.2 == spec.2 => BTN_GAP,
+                Some(_) => GROUP_GAP,
+            };
+            if !row.is_empty() && used + gap + spec.1 > room {
+                rows.push(vec![spec.clone()]);
+                used = spec.1;
+            } else {
+                row.push(spec.clone());
+                used += gap + spec.1;
+            }
+        }
+    }
+    rows
 }
 
 /// Where the toolbar sits on its output.
@@ -495,12 +541,14 @@ pub fn dock(
     }
 }
 
-/// The row `layout` moved up or down so its buttons start at `btn_y`.
+/// The rows of `layout` moved up or down together so the top one's buttons
+/// start at `btn_y`.
 fn row_at(layout: &[ToolButton], btn_y: f32) -> Vec<ToolButton> {
+    let top = layout.iter().map(|b| b.rect.1).fold(f32::MAX, f32::min);
     layout
         .iter()
         .map(|b| ToolButton {
-            rect: (b.rect.0, btn_y, b.rect.2, b.rect.3),
+            rect: (b.rect.0, b.rect.1 - top + btn_y, b.rect.2, b.rect.3),
             ..b.clone()
         })
         .collect()
@@ -822,7 +870,8 @@ pub fn render_toolbar(
     }
 
     // Group separators (at the midpoint of each group-boundary gap): upright
-    // between the buttons of a row, across between those of a column.
+    // between the buttons of a row, across the panel between rows and
+    // between the buttons of a column.
     for pair in layout.windows(2) {
         if pair[0].group != pair[1].group {
             let (a, b) = (pair[0].rect, pair[1].rect);
@@ -840,8 +889,8 @@ pub fn render_toolbar(
                 );
             } else {
                 let sep_y = ly((a.1 + a.3 + b.1) / 2.0);
-                let left = lx(a.0 + 6.0);
-                let right = lx(a.0 + a.2 - 6.0);
+                let left = lx(panel_x + PANEL_PAD_X + 6.0);
+                let right = lx(panel_x + panel_w - PANEL_PAD_X - 6.0);
                 fill_rect(
                     &mut pm,
                     left,
@@ -1560,6 +1609,100 @@ mod tests {
     fn a_selection_over_everything_leaves_the_toolbar_at_the_bottom() {
         let (_, at) = docked(Some((0.0, 0.0, 1920.0, 1080.0)));
         assert_eq!(at, Dock::Bottom);
+    }
+
+    /// The distinct rows of `layout`, top first, as their button y.
+    fn rows(layout: &[ToolButton]) -> Vec<f32> {
+        let mut ys: Vec<f32> = layout.iter().map(|b| b.rect.1).collect();
+        ys.sort_by(f32::total_cmp);
+        ys.dedup();
+        ys
+    }
+
+    /// Every button of `layout` is on a `w`-wide output, none overlap, and
+    /// they read left to right, top to bottom, in their order.
+    fn assert_fits(layout: &[ToolButton], w: f32) {
+        let panel = panel_rect(layout);
+        assert!(
+            panel.0 >= 0.0 && panel.0 + panel.2 <= w,
+            "panel {panel:?} off a {w} px output"
+        );
+        for pair in layout.windows(2) {
+            let (a, b) = (pair[0].rect, pair[1].rect);
+            assert!(!overlap(a, b), "{a:?} overlaps {b:?}");
+            assert!(
+                b.1 > a.1 || (b.1 == a.1 && b.0 > a.0),
+                "{:?} comes before {:?}",
+                pair[1].command,
+                pair[0].command
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_too_wide_for_the_output_wraps_onto_more_rows() {
+        let wide = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        assert_eq!(rows(&wide).len(), 1);
+        let layout = toolbar_layout(1000, 800, prefs(), false, &appearance());
+        assert_eq!(layout.len(), wide.len());
+        assert!(rows(&layout).len() > 1, "still one row on a narrow output");
+        assert_fits(&layout, 1000.0);
+        // The bottom row sits where the single row does.
+        let panel = panel_rect(&layout);
+        assert_eq!(panel.1 + panel.3, 800.0 - EDGE_MARGIN);
+        // Rows break between groups: no group is split across two.
+        for pair in layout.windows(2) {
+            if pair[0].rect.1 != pair[1].rect.1 {
+                assert_ne!(pair[0].group, pair[1].group);
+            }
+        }
+        let cancel = layout
+            .iter()
+            .position(|b| b.command == SessionCommand::Cancel)
+            .expect("a cancel button");
+        let (x, y, w, h) = layout[cancel].rect;
+        assert_eq!(
+            button_at(&layout, f64::from(x + w / 2.0), f64::from(y + h / 2.0)),
+            Some(cancel)
+        );
+    }
+
+    #[test]
+    fn a_group_too_wide_for_a_row_breaks_between_its_buttons() {
+        let layout = toolbar_layout(420, 900, prefs(), false, &appearance());
+        assert_fits(&layout, 420.0);
+        let editor = editor_toolbar_layout(360, 900, &appearance(), Tools::default());
+        assert!(rows(&editor).len() > 1);
+        assert_fits(&editor, 360.0);
+    }
+
+    #[test]
+    fn a_wrapped_toolbar_docks_at_the_top_in_one_piece() {
+        let row = toolbar_layout(1000, 800, prefs(), false, &appearance());
+        let below = panel_rect(&row);
+        let (layout, at) = dock(
+            row.clone(),
+            1000,
+            800,
+            Some((100.0, 300.0, 800.0, 480.0)),
+            Dock::Bottom,
+        );
+        assert_eq!(at, Dock::Top);
+        let panel = panel_rect(&layout);
+        assert_eq!(panel.1, EDGE_MARGIN);
+        assert_eq!(panel.3, below.3);
+        assert_eq!(rows(&layout).len(), rows(&row).len());
+        assert_fits(&layout, 1000.0);
+    }
+
+    #[test]
+    fn a_wrapped_toolbar_renders_its_rows() {
+        let layout = toolbar_layout(1000, 800, prefs(), false, &appearance());
+        let (pixmap, _, oy) =
+            render_toolbar(&layout, prefs(), &appearance(), 1, None).expect("a toolbar");
+        assert!(pixmap.width() <= 1000);
+        assert!(pixmap.height() as f32 > BTN_H + 2.0 * PANEL_PAD_Y);
+        assert_eq!(oy, panel_rect(&layout).1.round() as i32);
     }
 
     #[test]
