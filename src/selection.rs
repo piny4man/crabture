@@ -8,6 +8,7 @@ use crate::overlay::{
     MIN_SELECTION_SIZE, SelectionRect, clamp_selection_rect, move_selection_rect,
 };
 use crate::render;
+use crate::session::AreaSelection;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use tiny_skia::Pixmap;
 
@@ -251,6 +252,154 @@ pub(crate) fn map_rect(rect: SelectionRect, from: (u32, u32), to: (u32, u32)) ->
     let (x0, x1) = (edge(x, from.0, to.0), edge(x + w, from.0, to.0));
     let (y0, y1) = (edge(y, from.1, to.1), edge(y + h, from.1, to.1));
     (x0, y0, x1 - x0, y1 - y0)
+}
+
+/// The last area captured, kept between runs so `r` in the HUD and
+/// `--last-region` can take it again.  `rect` is on the output's `surface`
+/// grid as it stood then; a different grid now gets it mapped over.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LastRegion {
+    pub output: String,
+    pub rect: SelectionRect,
+    pub surface: (u32, u32),
+}
+
+impl LastRegion {
+    /// The region of an area capture, if it names its output and is not empty.
+    pub(crate) fn from_selection(selection: &AreaSelection) -> Option<Self> {
+        let (_, _, w, h) = selection.rect;
+        let output = selection
+            .output_name
+            .clone()
+            .filter(|name| !name.is_empty())?;
+        (w > 0 && h > 0).then_some(Self {
+            output,
+            rect: selection.rect,
+            surface: selection.surface_size,
+        })
+    }
+
+    /// The `last_region` file's text.
+    pub(crate) fn serialize(&self) -> String {
+        let (x, y, w, h) = self.rect;
+        let (sw, sh) = self.surface;
+        format!(
+            "output={}\nrect={x},{y},{w},{h}\nsurface={sw},{sh}\n",
+            self.output
+        )
+    }
+
+    /// Read what [`serialize`](Self::serialize) wrote; `None` on anything else.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let numbers = |value: &str| {
+            value
+                .split(',')
+                .map(|n| n.trim().parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>()
+        };
+        let (mut output, mut rect, mut surface) = (None, None, None);
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let (key, value) = line.split_once('=')?;
+            match key.trim() {
+                "output" => output = Some(value.trim().to_string()).filter(|o| !o.is_empty()),
+                "rect" => match numbers(value)?[..] {
+                    [x, y, w, h] if w > 0 && h > 0 => rect = Some((x, y, w, h)),
+                    _ => return None,
+                },
+                "surface" => match numbers(value)?[..] {
+                    [w, h] if w > 0 && h > 0 => surface = Some((w, h)),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        Some(Self {
+            output: output?,
+            rect: rect?,
+            surface: surface?,
+        })
+    }
+
+    /// The region on its output's `grid` now: mapped over when the grid
+    /// changed, and kept on it.
+    pub(crate) fn restore(&self, grid: (u32, u32)) -> SelectionRect {
+        let rect = if grid == self.surface {
+            self.rect
+        } else {
+            map_rect(self.rect, self.surface, grid)
+        };
+        clamp_selection_rect(rect, grid)
+    }
+
+    /// Width over height.
+    pub(crate) fn ratio(&self) -> f64 {
+        let (_, _, w, h) = self.rect;
+        f64::from(w.max(1)) / f64::from(h.max(1))
+    }
+}
+
+/// Where `r` puts the last region: the index of the output named like it,
+/// among `outputs` as `(name, grid)`, and the region there.  `None` when that
+/// output is gone.
+pub(crate) fn restore_target<'a>(
+    last: &LastRegion,
+    outputs: impl IntoIterator<Item = (&'a str, (u32, u32))>,
+) -> Option<(usize, SelectionRect)> {
+    outputs
+        .into_iter()
+        .enumerate()
+        .find(|(_, (name, _))| *name == last.output)
+        .map(|(idx, (_, grid))| (idx, last.restore(grid)))
+}
+
+/// The ratio a Shift drag keeps: the last region's, else square.
+pub(crate) fn locked_ratio(last: Option<&LastRegion>) -> f64 {
+    last.map_or(1.0, LastRegion::ratio)
+}
+
+/// `current` moved so the drag from `start` keeps `ratio` (width over
+/// height): as large as the pointer asks on either axis, going the way the
+/// pointer went, and shrunk to stay on the `grid`.
+pub(crate) fn lock_aspect(
+    start: (f64, f64),
+    current: (f64, f64),
+    ratio: f64,
+    grid: (u32, u32),
+) -> (f64, f64) {
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+    let (dx, dy) = (current.0 - start.0, current.1 - start.1);
+    let (sign_x, sign_y) = (
+        if dx < 0.0 { -1.0 } else { 1.0 },
+        if dy < 0.0 { -1.0 } else { 1.0 },
+    );
+    // Room from the start to the grid edge the drag goes towards.
+    let room_x = if sign_x < 0.0 {
+        start.0
+    } else {
+        f64::from(grid.0) - start.0
+    }
+    .max(0.0);
+    let room_y = if sign_y < 0.0 {
+        start.1
+    } else {
+        f64::from(grid.1) - start.1
+    }
+    .max(0.0);
+    let mut w = dx.abs().max(dy.abs() * ratio);
+    let mut h = w / ratio;
+    if w > room_x {
+        w = room_x;
+        h = w / ratio;
+    }
+    if h > room_y {
+        h = room_y;
+        w = h * ratio;
+    }
+    (start.0 + sign_x * w, start.1 + sign_y * h)
 }
 
 /// Gap between the selection and its size label, and the label's padding,
@@ -657,5 +806,150 @@ mod tests {
             selection_key(&mut entry, Keysym::Left, none, None, (1000, 800)),
             KeyEffect::Unhandled
         );
+    }
+
+    fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6
+    }
+
+    fn region() -> LastRegion {
+        LastRegion {
+            output: "DP-1".to_string(),
+            rect: (100, 50, 400, 300),
+            surface: (1920, 1080),
+        }
+    }
+
+    #[test]
+    fn the_last_region_round_trips_through_its_file() {
+        let last = region();
+        assert_eq!(LastRegion::parse(&last.serialize()), Some(last));
+    }
+
+    #[test]
+    fn a_broken_last_region_file_is_ignored() {
+        assert_eq!(LastRegion::parse(""), None);
+        assert_eq!(
+            LastRegion::parse("output=DP-1\nrect=1,2,3\nsurface=10,10\n"),
+            None
+        );
+        assert_eq!(
+            LastRegion::parse("output=\nrect=1,2,3,4\nsurface=10,10\n"),
+            None
+        );
+        assert_eq!(
+            LastRegion::parse("output=DP-1\nrect=1,2,0,4\nsurface=10,10\n"),
+            None
+        );
+        assert_eq!(LastRegion::parse("output=DP-1\nrect=1,2,3,4\n"), None);
+    }
+
+    #[test]
+    fn an_area_capture_is_kept_only_with_its_output() {
+        let selection = AreaSelection {
+            rect: (100, 50, 400, 300),
+            surface_size: (1920, 1080),
+            output_name: Some("DP-1".to_string()),
+        };
+        assert_eq!(LastRegion::from_selection(&selection), Some(region()));
+        let unnamed = AreaSelection {
+            output_name: None,
+            ..selection.clone()
+        };
+        assert_eq!(LastRegion::from_selection(&unnamed), None);
+        let empty = AreaSelection {
+            rect: (100, 50, 0, 300),
+            ..selection
+        };
+        assert_eq!(LastRegion::from_selection(&empty), None);
+    }
+
+    #[test]
+    fn the_last_region_comes_back_where_it_was() {
+        assert_eq!(region().restore((1920, 1080)), (100, 50, 400, 300));
+    }
+
+    #[test]
+    fn the_last_region_follows_a_different_scale() {
+        // The output now has twice the pixels: the region covers the same part.
+        assert_eq!(region().restore((3840, 2160)), (200, 100, 800, 600));
+        // And half: it shrinks with it.
+        assert_eq!(region().restore((960, 540)), (50, 25, 200, 150));
+    }
+
+    #[test]
+    fn the_last_region_stays_on_a_smaller_output() {
+        let last = LastRegion {
+            rect: (1600, 900, 300, 150),
+            ..region()
+        };
+        // Same grid scale but a broken record past the edge: kept on it.
+        let wide = LastRegion {
+            surface: (1000, 1000),
+            rect: (900, 900, 300, 300),
+            ..region()
+        };
+        let (x, y, w, h) = wide.restore((1000, 1000));
+        assert!(x + w <= 1000 && y + h <= 1000, "{:?}", (x, y, w, h));
+        assert_eq!(last.restore((1920, 1080)), (1600, 900, 300, 150));
+    }
+
+    #[test]
+    fn r_finds_the_output_of_the_last_region() {
+        let outputs = [("eDP-1", (2880, 1800)), ("DP-1", (3840, 2160))];
+        assert_eq!(
+            restore_target(&region(), outputs),
+            Some((1, (200, 100, 800, 600)))
+        );
+    }
+
+    #[test]
+    fn r_does_nothing_when_the_output_is_gone() {
+        let outputs = [("eDP-1", (2880, 1800)), ("HDMI-A-1", (1920, 1080))];
+        assert_eq!(restore_target(&region(), outputs), None);
+    }
+
+    #[test]
+    fn shift_locks_a_square_by_default() {
+        assert_eq!(locked_ratio(None), 1.0);
+        let grid = (1000, 800);
+        // The larger axis wins.
+        assert!(near(
+            lock_aspect((100.0, 100.0), (300.0, 150.0), 1.0, grid),
+            (300.0, 300.0)
+        ));
+        assert!(near(
+            lock_aspect((100.0, 100.0), (150.0, 400.0), 1.0, grid),
+            (400.0, 400.0)
+        ));
+        // It goes the way the pointer went.
+        assert!(near(
+            lock_aspect((500.0, 500.0), (400.0, 450.0), 1.0, grid),
+            (400.0, 400.0)
+        ));
+        assert!(near(
+            lock_aspect((500.0, 500.0), (600.0, 300.0), 1.0, grid),
+            (700.0, 300.0)
+        ));
+    }
+
+    #[test]
+    fn shift_locks_the_ratio_of_the_last_region() {
+        let ratio = locked_ratio(Some(&region()));
+        assert!((ratio - 4.0 / 3.0).abs() < 1e-9);
+        let end = lock_aspect((0.0, 0.0), (400.0, 10.0), ratio, (1000, 800));
+        assert!(near(end, (400.0, 300.0)), "{end:?}");
+        let end = lock_aspect((0.0, 0.0), (10.0, 300.0), ratio, (1000, 800));
+        assert!(near(end, (400.0, 300.0)), "{end:?}");
+    }
+
+    #[test]
+    fn a_locked_drag_stays_on_the_output() {
+        // A square from near the right edge is as large as fits.
+        let end = lock_aspect((900.0, 100.0), (990.0, 700.0), 1.0, (1000, 800));
+        assert!(near(end, (1000.0, 200.0)), "{end:?}");
+        let ratio = 2.0;
+        let end = lock_aspect((100.0, 700.0), (900.0, 790.0), ratio, (1000, 800));
+        assert!(near(end, (300.0, 800.0)), "{end:?}");
     }
 }

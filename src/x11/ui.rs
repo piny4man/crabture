@@ -16,7 +16,7 @@ use crate::overlay::{
 };
 use crate::render;
 use crate::scene::{Guides, Outline, Scene, Sprite};
-use crate::selection::{self, KeyEffect, KeyModifiers, SizeEntry};
+use crate::selection::{self, KeyEffect, KeyModifiers, LastRegion, SizeEntry};
 use crate::session::{CaptureMode, GraphicalPreferences, SessionCommand};
 use image::RgbaImage;
 use smithay_client_toolkit::seat::keyboard::Keysym;
@@ -140,6 +140,9 @@ pub struct Ui<'a> {
     size_entry: SizeEntry,
     label: Option<SizeLabel>,
     label_generation: u64,
+    /// The area captured last, which `r` brings back and whose ratio a Shift
+    /// drag keeps.
+    last_region: Option<LastRegion>,
 }
 
 impl<'a> Ui<'a> {
@@ -188,6 +191,7 @@ impl<'a> Ui<'a> {
             size_entry: SizeEntry::default(),
             label: None,
             label_generation: 0,
+            last_region: None,
         };
         ui.pointer_moved(pointer);
         ui
@@ -196,6 +200,12 @@ impl<'a> Ui<'a> {
     /// Let the loupe read each monitor's frozen screen, in monitor order.
     pub fn with_frames(mut self, frames: Vec<&'a RgbaImage>) -> Self {
         self.frames = frames;
+        self
+    }
+
+    /// Remember the area captured last, for `r` and the Shift drag.
+    pub fn with_last_region(mut self, last_region: Option<LastRegion>) -> Self {
+        self.last_region = last_region;
         self
     }
 
@@ -290,11 +300,21 @@ impl<'a> Ui<'a> {
     }
 
     fn drag_to(&mut self, root: (i32, i32)) {
+        let ratio = self
+            .modifiers
+            .shift
+            .then(|| selection::locked_ratio(self.last_region.as_ref()));
         let panel = &mut self.panels[self.active];
         let point = panel.local(root);
         match panel.area_drag {
             Some(AreaDrag::Drawing) => {
-                panel.current = Some((f64::from(point.0), f64::from(point.1)));
+                let point = (f64::from(point.0), f64::from(point.1));
+                panel.current = Some(match (ratio, panel.start) {
+                    (Some(ratio), Some(start)) => {
+                        selection::lock_aspect(start, point, ratio, panel.size)
+                    }
+                    _ => point,
+                });
             }
             Some(AreaDrag::Moving {
                 original,
@@ -473,6 +493,9 @@ impl<'a> Ui<'a> {
         };
         match keysym {
             Keysym::Return => self.apply(SessionCommand::Capture),
+            Keysym::r | Keysym::R if preferences.mode == CaptureMode::Area => {
+                self.restore_last_region();
+            }
             Keysym::x | Keysym::X => {
                 if let Some(color) = self.loupe_color() {
                     self.apply(SessionCommand::CopyColor(color));
@@ -492,6 +515,23 @@ impl<'a> Ui<'a> {
                 }
             }
         }
+    }
+
+    /// `r`: bring back the area captured last, on its monitor, in place of
+    /// any selection.  Nothing happens when that monitor is gone.
+    fn restore_last_region(&mut self) {
+        let Some(last) = &self.last_region else {
+            return;
+        };
+        let outputs = self.panels.iter().map(|p| (p.name.as_str(), p.size));
+        let Some((idx, rect)) = selection::restore_target(last, outputs) else {
+            return;
+        };
+        self.size_entry.clear();
+        for panel in &mut self.panels {
+            panel.clear_selection();
+        }
+        self.panels[idx].selection = Some(rect);
     }
 
     fn apply(&mut self, command: SessionCommand) {
@@ -1271,5 +1311,77 @@ mod tests {
         ui.key_pressed(Keysym::_5);
         ui.key_pressed(Keysym::Right);
         assert_eq!(ui.outcome(), None);
+    }
+
+    /// A region saved on a 500×400 grid: half of the monitors' 1000×800.
+    fn last(output: &str) -> LastRegion {
+        LastRegion {
+            output: output.to_string(),
+            rect: (100, 100, 200, 100),
+            surface: (500, 400),
+        }
+    }
+
+    const SHIFT: KeyModifiers = KeyModifiers {
+        shift: true,
+        alt: false,
+    };
+
+    #[test]
+    fn r_brings_back_the_last_region_on_its_monitor() {
+        let mut ui = ui_area().with_last_region(Some(last("DP-2")));
+        drag(&mut ui, (100, 100), (300, 250));
+        ui.key_pressed(Keysym::r);
+        assert_eq!(selection_on(&ui, 0), None);
+        assert_eq!(selection_on(&ui, 1), Some((200, 200, 400, 200)));
+        assert_eq!(ui.outcome(), None);
+    }
+
+    #[test]
+    fn r_leaves_the_selection_when_the_last_monitor_is_gone() {
+        let mut ui = ui_area().with_last_region(Some(last("HDMI-A-1")));
+        drag(&mut ui, (100, 100), (300, 250));
+        ui.key_pressed(Keysym::r);
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 200, 150)));
+        assert_eq!(selection_on(&ui, 1), None);
+    }
+
+    #[test]
+    fn r_is_only_for_area_mode() {
+        let mut ui =
+            ui(Purpose::Hud(prefs(CaptureMode::Window))).with_last_region(Some(last("DP-1")));
+        ui.key_pressed(Keysym::r);
+        assert_eq!(selection_on(&ui, 0), None);
+    }
+
+    #[test]
+    fn a_shift_drag_draws_a_square() {
+        let mut ui = ui_area();
+        ui.set_modifiers(SHIFT);
+        drag(&mut ui, (100, 100), (300, 150));
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 200, 200)));
+    }
+
+    #[test]
+    fn a_shift_drag_keeps_the_last_region_ratio() {
+        let mut ui = ui_area().with_last_region(Some(last("DP-2")));
+        ui.set_modifiers(SHIFT);
+        drag(&mut ui, (100, 100), (300, 110));
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 200, 100)));
+    }
+
+    #[test]
+    fn a_shift_drag_locks_the_select_overlay_too() {
+        let mut ui = ui(Purpose::Select);
+        ui.set_modifiers(SHIFT);
+        drag(&mut ui, (100, 100), (150, 300));
+        assert_eq!(
+            ui.into_outcome(),
+            Outcome::Selected((
+                Some((100, 100, 200, 200)),
+                (1000, 800),
+                Some("DP-1".to_string())
+            ))
+        );
     }
 }
