@@ -12,6 +12,7 @@ Standalone Linux screenshot tool written in Rust. No external dependencies requi
 - **Full-screen capture** — instant screenshot of primary or any monitor
 - **Region capture** — specify exact coordinates (`x,y,WxH`)
 - **Interactive area selection** — click and drag with visual overlay feedback
+- **Annotations** — draw rectangles on the selected area before it is copied or saved
 - **Interactive TUI** — optional guided menu for timing, target, and save method
 - **Multi-monitor support** — list and capture any connected monitor
 - **Clipboard support** — copy screenshots directly to the clipboard
@@ -157,6 +158,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `A`: Area mode. Drag to draw a selection, adjust it, then press `Enter` or click `CAPTURE`. Hold `Shift` while drawing to lock the aspect ratio: square, or the ratio of the last area captured. `Shift` works in `--select` too.
 - Quick mode: set `quick=copy` or `quick=save` in the preferences file (`quick=off` is the default) and releasing the drag captures the area at once, with no toolbar step, copying or saving as that line says. A window click in window mode uses that output too. Hold `Ctrl` while releasing to keep the selection and adjust it as usual. Moving or resizing a selection never captures. The toolbar's own output choice stays saved for normal captures.
 - `R`: In area mode, bring back the last area captured, on the monitor it was on. It is mapped over if that monitor's resolution changed, and nothing happens if the monitor is not connected. `--last-region` captures it with no overlay and fails when the monitor is gone.
+- `E` or `ANNOTATE`: In area mode, with an area selected, open the editor on it, in the same overlay. Drag inside the area to draw a rectangle. Click a rectangle to select it, drag it to move it, and press `Delete` or `Backspace` to remove it. `Ctrl+Z` undoes; `Ctrl+Y` or `Ctrl+Shift+Z` redoes. `Enter` or `DONE` captures the area with the rectangles drawn in: copy, save and the other outputs all use the annotated image. `Escape` or `BACK` leaves the editor and drops its rectangles, so you can adjust the area again. The editor's toolbar row replaces the main one while it is open.
 - `W`: Window mode. Move over or click a window target; click captures the selected target.
 - `Space`: Switches from area mode to window mode.
 - Arrow keys: Move the area selection 1 pixel; with `Shift`, 10 pixels. `Alt`+arrows resize it from the bottom-right corner. Steps are physical pixels of the captured image, so on a scaled (HiDPI) monitor one step is one pixel of the screenshot. Holding a key repeats it.
@@ -191,6 +193,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - Scaling: verify area crops on 1x, integer-scaled, and fractional-scaled displays.
 - Multi-monitor: verify `SCREEN`/`F` captures the intended output and `--list-monitors` reports usable monitor identities.
 - Clipboard: verify copied images remain pasteable after the main `crabture` process exits.
+- Annotations: on both Wayland and X11, at 1x and scaled, draw, move, delete, undo and redo rectangles, then confirm the copied or saved image shows them exactly where the overlay did.
 
 ## Appearance
 

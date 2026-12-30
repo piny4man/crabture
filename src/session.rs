@@ -3,6 +3,9 @@ pub struct AreaSelection {
     pub rect: (u32, u32, u32, u32),
     pub surface_size: (u32, u32),
     pub output_name: Option<String>,
+    /// Shapes drawn on the area in the editor, in `rect`'s pixels relative
+    /// to its top-left corner.  Drawn onto the capture before it is used.
+    pub annotations: Vec<crate::editor::Shape>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -206,6 +209,10 @@ pub enum SessionCommand {
     /// Copy a color picked with the loupe, as `#rrggbb`, and end the session.
     CopyColor(String),
     Capture,
+    /// Open the annotation editor on the confirmed area.
+    Annotate,
+    /// A command for the annotation editor.
+    Edit(crate::editor::EditCommand),
     Cancel,
 }
 
@@ -303,6 +310,8 @@ impl CaptureSession {
             }
             SessionCommand::CopyColor(color) => SessionOutcome::CopyColor(color),
             SessionCommand::Cancel => SessionOutcome::Cancelled,
+            // The overlay owns the editor: these never end the session.
+            SessionCommand::Annotate | SessionCommand::Edit(_) => SessionOutcome::Continue,
             SessionCommand::Capture => SessionOutcome::Unsupported(self.unsupported_message()),
         }
     }
@@ -417,6 +426,7 @@ mod tests {
             rect: (10, 20, 30, 40),
             surface_size: (800, 600),
             output_name: Some("eDP-1".to_string()),
+            annotations: Vec::new(),
         };
         let preferences = session.preferences();
 

@@ -11,6 +11,7 @@
 //! canvas.
 
 use crate::appearance::Appearance;
+use crate::editor::EditCommand;
 use crate::scene::Rect;
 use crate::session::SessionCommand;
 use crate::session::{CaptureMode, GraphicalPreferences, OutputDestination, SaveLocationChoice};
@@ -194,157 +195,181 @@ pub fn toolbar_layout(
     let location_val = location_value(prefs.location).to_string();
     let cursor_val = cursor_value(prefs.cursor, frame_cursor).to_string();
 
-    // (kind, width, group)
-    let specs: Vec<(ToolKind, f32, u8)> = vec![
-        {
-            let k = ToolKind::Mode {
-                icon: Icon::Area,
-                label: "Area",
-                shortcut: 'A',
-                mode: CaptureMode::Area,
-            };
-            let w = mode_width(font, "Area", 'A');
-            (k, w, 0)
-        },
-        {
-            let k = ToolKind::Mode {
-                icon: Icon::Window,
-                label: "Window",
-                shortcut: 'W',
-                mode: CaptureMode::Window,
-            };
-            let w = mode_width(font, "Window", 'W');
-            (k, w, 0)
-        },
-        {
-            let k = ToolKind::Mode {
-                icon: Icon::FullScreen,
-                label: "Screen",
-                shortcut: 'F',
-                mode: CaptureMode::FullScreen,
-            };
-            let w = mode_width(font, "Screen", 'F');
-            (k, w, 0)
-        },
-        {
-            let w = chip_width(font, "Output", &output_val, 'O');
-            let k = ToolKind::Chip {
-                category: "Output",
-                value: output_val,
-                shortcut: 'O',
-            };
-            (k, w, 1)
-        },
-        {
-            let w = chip_width(font, "Format", &format_val, 'P');
-            let k = ToolKind::Chip {
-                category: "Format",
-                value: format_val,
-                shortcut: 'P',
-            };
-            (k, w, 1)
-        },
-        {
-            let w = chip_width(font, "Location", &location_val, 'L');
-            let k = ToolKind::Chip {
-                category: "Location",
-                value: location_val,
-                shortcut: 'L',
-            };
-            (k, w, 1)
-        },
-        {
-            let w = chip_width(font, "Cursor", &cursor_val, 'C');
-            let k = ToolKind::Chip {
-                category: "Cursor",
-                value: cursor_val,
-                shortcut: 'C',
-            };
-            (k, w, 1)
-        },
-        {
-            let k = ToolKind::Action {
-                label: "Capture",
-                hint: Hint::Return,
-                accent: true,
-            };
-            let w = action_width(font, "Capture", Hint::Return);
-            (k, w, 2)
-        },
-        {
-            let k = ToolKind::Action {
-                label: "Cancel",
-                hint: Hint::Key("esc"),
-                accent: false,
-            };
-            let w = action_width(font, "Cancel", Hint::Key("esc"));
-            (k, w, 2)
-        },
+    let mode = |icon, label, shortcut, mode| {
+        let w = mode_width(font, label, shortcut);
+        let kind = ToolKind::Mode {
+            icon,
+            label,
+            shortcut,
+            mode,
+        };
+        (kind, w, 0, SessionCommand::SetMode(mode))
+    };
+    let chip = |category, value: String, shortcut, command| {
+        let w = chip_width(font, category, &value, shortcut);
+        let kind = ToolKind::Chip {
+            category,
+            value,
+            shortcut,
+        };
+        (kind, w, 1, command)
+    };
+    let mut specs = vec![
+        mode(Icon::Area, "Area", 'A', CaptureMode::Area),
+        mode(Icon::Window, "Window", 'W', CaptureMode::Window),
+        mode(Icon::FullScreen, "Screen", 'F', CaptureMode::FullScreen),
+        chip(
+            "Output",
+            output_val,
+            'O',
+            SessionCommand::SetOutput(prefs.output.next()),
+        ),
+        chip(
+            "Format",
+            format_val,
+            'P',
+            SessionCommand::SetFormat(prefs.format.next()),
+        ),
+        chip(
+            "Location",
+            location_val,
+            'L',
+            SessionCommand::SetLocation(prefs.location.next()),
+        ),
+        chip(
+            "Cursor",
+            cursor_val,
+            'C',
+            SessionCommand::SetCursor(!prefs.cursor),
+        ),
     ];
-
-    let commands: Vec<SessionCommand> = vec![
-        SessionCommand::SetMode(CaptureMode::Area),
-        SessionCommand::SetMode(CaptureMode::Window),
-        SessionCommand::SetMode(CaptureMode::FullScreen),
-        SessionCommand::SetOutput(prefs.output.next()),
-        SessionCommand::SetFormat(prefs.format.next()),
-        SessionCommand::SetLocation(prefs.location.next()),
-        SessionCommand::SetCursor(!prefs.cursor),
-        SessionCommand::Capture,
-        SessionCommand::Cancel,
-    ];
-
-    // Total width: button widths + inner gaps + group-boundary gaps.
-    let mut total = 0.0_f32;
-    for (i, (_, w, group)) in specs.iter().enumerate() {
-        total += w;
-        if i + 1 < specs.len() {
-            let next_group = specs[i + 1].2;
-            total += if next_group == *group {
-                BTN_GAP
-            } else {
-                GROUP_GAP
-            };
-        }
+    // Annotating needs an area to draw on.
+    if prefs.mode == CaptureMode::Area {
+        specs.push(action(
+            font,
+            "Annotate",
+            Hint::Key("e"),
+            false,
+            SessionCommand::Annotate,
+        ));
     }
+    specs.push(action(
+        font,
+        "Capture",
+        Hint::Return,
+        true,
+        SessionCommand::Capture,
+    ));
+    specs.push(action(
+        font,
+        "Cancel",
+        Hint::Key("esc"),
+        false,
+        SessionCommand::Cancel,
+    ));
+    place(specs, surface_w, surface_h)
+}
+
+/// One button before it is placed: what it shows, its width, its group (a
+/// wider gap and a separator come between groups) and what it does.
+type Spec = (ToolKind, f32, u8, SessionCommand);
+
+fn action(
+    font: &FontVec,
+    label: &'static str,
+    hint: Hint,
+    accent: bool,
+    command: SessionCommand,
+) -> Spec {
+    let w = action_width(font, label, hint);
+    (
+        ToolKind::Action {
+            label,
+            hint,
+            accent,
+        },
+        w,
+        2,
+        command,
+    )
+}
+
+/// The annotation editor's toolbar row, in place of the main one while the
+/// editor is open: its tool, the history and the way out.  The tool shows as
+/// the active mode when drawn with area preferences.
+#[hotpath::measure]
+pub fn editor_toolbar_layout(
+    surface_w: usize,
+    surface_h: usize,
+    appearance: &Appearance,
+) -> Vec<ToolButton> {
+    if surface_w == 0 || surface_h == 0 {
+        return Vec::new();
+    }
+    let font = appearance.font();
+    let edit = |label, key, command| {
+        let (kind, w, _, command) = action(
+            font,
+            label,
+            Hint::Key(key),
+            false,
+            SessionCommand::Edit(command),
+        );
+        (kind, w, 1, command)
+    };
+    let specs = vec![
+        (
+            ToolKind::Mode {
+                icon: Icon::Area,
+                label: "Rect",
+                shortcut: 'R',
+                mode: CaptureMode::Area,
+            },
+            mode_width(font, "Rect", 'R'),
+            0,
+            SessionCommand::Edit(EditCommand::Rect),
+        ),
+        edit("Undo", "ctrl z", EditCommand::Undo),
+        edit("Redo", "ctrl y", EditCommand::Redo),
+        edit("Delete", "del", EditCommand::Delete),
+        action(font, "Done", Hint::Return, true, SessionCommand::Capture),
+        action(
+            font,
+            "Back",
+            Hint::Key("esc"),
+            false,
+            SessionCommand::Edit(EditCommand::Back),
+        ),
+    ];
+    place(specs, surface_w, surface_h)
+}
+
+/// Lay `specs` out left to right, centred along the bottom of the surface.
+fn place(specs: Vec<Spec>, surface_w: usize, surface_h: usize) -> Vec<ToolButton> {
+    let gap = |a: u8, b: u8| if a == b { BTN_GAP } else { GROUP_GAP };
+    let total: f32 = specs.iter().map(|s| s.1).sum::<f32>()
+        + specs.windows(2).map(|p| gap(p[0].2, p[1].2)).sum::<f32>();
 
     let start_x = ((surface_w as f32 - total) / 2.0).max(PANEL_PAD_X + 2.0);
     let panel_bottom = surface_h as f32 - MARGIN_BOTTOM;
     let btn_y = panel_bottom - PANEL_H + PANEL_PAD_Y;
 
-    let count = specs.len();
-    let mut buttons = Vec::with_capacity(count);
+    let groups: Vec<u8> = specs.iter().map(|s| s.2).collect();
+    let mut buttons = Vec::with_capacity(specs.len());
     let mut x = start_x;
-    for (i, (kind, w, group)) in specs.into_iter().enumerate() {
+    for (i, (kind, w, group, command)) in specs.into_iter().enumerate() {
         buttons.push(ToolButton {
             rect: (x, btn_y, w, BTN_H),
-            command: commands[i].clone(),
+            command,
             kind,
             group,
         });
         x += w;
-        // Gap to the next button: a wider separator between groups.
-        if let Some(next_group) = group_at(i + 1) {
-            x += if next_group == group {
-                BTN_GAP
-            } else {
-                GROUP_GAP
-            };
+        if let Some(&next) = groups.get(i + 1) {
+            x += gap(group, next);
         }
     }
-
     buttons
-}
-
-/// Group index for the button at `index` in the fixed toolbar order
-/// (0 = modes, 1 = option chips, 2 = actions).  Returns `None` past the end.
-fn group_at(index: usize) -> Option<u8> {
-    match index {
-        0..=2 => Some(0),
-        3..=6 => Some(1),
-        7..=8 => Some(2),
-        _ => None,
-    }
 }
 
 /// Return the index of the button containing the logical point, if any.
@@ -863,6 +888,18 @@ pub fn blit_argb(
     }
 }
 
+/// A premultiplied ARGB pixel over an opaque `under` RGB, as `0x00rrggbb`:
+/// how the X11 overlay shows the frozen screen, and how annotations are
+/// exported onto the crop, so both give the same pixels.
+pub fn blend_over(over: u32, under: [u8; 3]) -> u32 {
+    let [alpha, r, g, b] = over.to_be_bytes();
+    let keep = 255 - u32::from(alpha);
+    let mix = |over: u8, under: u8| {
+        (u32::from(over) + (u32::from(under) * keep + 127) / 255).min(255) as u8
+    };
+    u32::from_be_bytes([0, mix(r, under[0]), mix(g, under[1]), mix(b, under[2])])
+}
+
 #[inline]
 fn pack_argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
@@ -922,7 +959,7 @@ mod tests {
     #[test]
     fn layout_emits_expected_commands_in_order() {
         let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
-        assert_eq!(layout.len(), 9);
+        assert_eq!(layout.len(), 10);
         assert_eq!(
             layout[0].command,
             SessionCommand::SetMode(CaptureMode::Area)
@@ -936,8 +973,49 @@ mod tests {
             SessionCommand::SetMode(CaptureMode::FullScreen)
         );
         assert_eq!(layout[6].command, SessionCommand::SetCursor(true));
-        assert_eq!(layout[7].command, SessionCommand::Capture);
-        assert_eq!(layout[8].command, SessionCommand::Cancel);
+        assert_eq!(layout[7].command, SessionCommand::Annotate);
+        assert_eq!(layout[8].command, SessionCommand::Capture);
+        assert_eq!(layout[9].command, SessionCommand::Cancel);
+    }
+
+    #[test]
+    fn annotate_is_offered_only_in_area_mode() {
+        let window = GraphicalPreferences {
+            mode: CaptureMode::Window,
+            ..prefs()
+        };
+        let layout = toolbar_layout(1920, 1080, window, false, &appearance());
+        assert_eq!(layout.len(), 9);
+        assert!(layout.iter().all(|b| b.command != SessionCommand::Annotate));
+    }
+
+    #[test]
+    fn the_editor_row_has_its_tools_history_and_done() {
+        use crate::editor::EditCommand;
+        let layout = editor_toolbar_layout(1920, 1080, &appearance());
+        let commands: Vec<_> = layout.iter().map(|b| b.command.clone()).collect();
+        assert_eq!(
+            commands,
+            [
+                SessionCommand::Edit(EditCommand::Rect),
+                SessionCommand::Edit(EditCommand::Undo),
+                SessionCommand::Edit(EditCommand::Redo),
+                SessionCommand::Edit(EditCommand::Delete),
+                SessionCommand::Capture,
+                SessionCommand::Edit(EditCommand::Back),
+            ]
+        );
+        let groups: Vec<_> = layout.iter().map(|b| b.group).collect();
+        assert_eq!(groups, [0, 1, 1, 1, 2, 2]);
+        // Laid out left to right with a wider gap between groups.
+        let gap = |i: usize| layout[i + 1].rect.0 - (layout[i].rect.0 + layout[i].rect.2);
+        assert_eq!(gap(1), BTN_GAP);
+        assert_eq!(gap(0), GROUP_GAP);
+        assert_eq!(gap(3), GROUP_GAP);
+        // The Rect tool shows as the active mode.
+        let p = prefs();
+        assert!(render_toolbar(&layout, p, &appearance(), 1, None).is_some());
+        assert!(matches!(layout[0].kind, ToolKind::Mode { mode, .. } if mode == p.mode));
     }
 
     fn cursor_chip(prefs: GraphicalPreferences, frame_cursor: bool) -> (String, SessionCommand) {

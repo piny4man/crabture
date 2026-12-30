@@ -12,12 +12,13 @@
 //! [`crate::x11`].
 
 use crate::appearance::{Appearance, ColorSet, FontKey};
+use crate::editor::{self, Editor};
 use crate::frame::FrozenFrame;
 use crate::loupe;
 use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
-use crate::scene::{self, Crosshair, Guides, Outline, Rect, Scene, Sprite};
+use crate::scene::{self, Annotations, Crosshair, Guides, Outline, Rect, Scene, Sprite};
 use crate::selection::{self, KeyEffect, KeyModifiers, LastRegion, SizeEntry};
 use crate::session::{
     AreaSelection, CaptureMode, FullScreenSelection, GraphicalPreferences, SessionCommand,
@@ -238,6 +239,7 @@ fn capture_area_command(
             rect,
             surface_size,
             output_name,
+            annotations: Vec::new(),
         },
         preferences,
     )
@@ -457,6 +459,7 @@ fn run_legacy_overlay(
         modifiers: KeyModifiers::default(),
         size_entry: SizeEntry::default(),
         last_region,
+        editor: None,
         exit: false,
         cancelled: false,
     };
@@ -558,6 +561,7 @@ pub fn run_screenshot_hud(
         modifiers: KeyModifiers::default(),
         size_entry: SizeEntry::default(),
         last_region,
+        editor: None,
         exit: false,
         cancelled: false,
     };
@@ -722,6 +726,27 @@ fn legacy_background(picking: bool, colors: &ColorSet) -> u32 {
     if picking { CLEAR_PIXEL } else { colors.overlay }
 }
 
+/// What the annotation editor puts on one overlay's frame.
+#[derive(Clone, Copy, Default)]
+struct Editing<'a> {
+    /// The editor is open, on any overlay: the toolbar is its row.
+    toolbar: bool,
+    /// The editor, when it is open on this overlay's area.
+    editor: Option<&'a Editor>,
+}
+
+impl<'a> Editing<'a> {
+    fn of(editor: &'a Option<(usize, Editor)>, idx: usize) -> Self {
+        Editing {
+            toolbar: editor.is_some(),
+            editor: editor
+                .as_ref()
+                .filter(|(editing, _)| *editing == idx)
+                .map(|(_, editor)| editor),
+        }
+    }
+}
+
 /// A toolbar pixmap together with the inputs it was rendered for, so we can
 /// reuse it across frames and only re-rasterize when something actually
 /// affecting the toolbar changes.
@@ -731,6 +756,8 @@ struct ToolbarCache {
     font_key: FontKey,
     scale: usize,
     hovered: Option<usize>,
+    /// Whether this is the editor's row.
+    editing: bool,
     lw: usize,
     lh: usize,
     pixmap: tiny_skia::Pixmap,
@@ -914,6 +941,8 @@ struct OverlayState {
     /// The area captured last: `r` brings it back, and a Shift drag keeps
     /// its ratio.
     last_region: Option<LastRegion>,
+    /// The annotation editor, open on the area selected on that overlay.
+    editor: Option<(usize, Editor)>,
     exit: bool,
     cancelled: bool,
 }
@@ -1125,6 +1154,45 @@ impl OverlayState {
         true
     }
 
+    /// `e`: open the editor on the confirmed area, when there is one.
+    /// Returns whether it opened.
+    fn open_editor(&mut self) -> bool {
+        if self.editor.is_some() || self.preferences.mode != CaptureMode::Area {
+            return false;
+        }
+        let Some((idx, crop)) =
+            self.overlays.iter().enumerate().find_map(|(idx, ov)| {
+                editor_crop(ov.selection, ov.selecting).map(|crop| (idx, crop))
+            })
+        else {
+            return false;
+        };
+        self.size_entry.clear();
+        for ov in &mut self.overlays {
+            ov.typing = None;
+            // The hover was on the other row.
+            ov.hovered_button = None;
+        }
+        let ov = &self.overlays[idx];
+        let tolerance = editor_tolerance(ov.grid.0, ov.surface_w);
+        self.editor = Some((idx, Editor::new(crop, tolerance)));
+        true
+    }
+
+    /// A surface-local logical point on overlay `idx` in the open editor's
+    /// crop pixels.  A drag may carry on onto another output: its point is
+    /// taken through the outputs' global positions.
+    fn editor_point(&self, idx: usize, point: (f64, f64)) -> Option<(i32, i32)> {
+        let (editing, _) = self.editor.as_ref()?;
+        let ov = &self.overlays[*editing];
+        let from = self.overlays.get(idx)?.output_origin;
+        let local = (
+            point.0 + f64::from(from.0 - ov.output_origin.0),
+            point.1 + f64::from(from.1 - ov.output_origin.1),
+        );
+        Some(crop_point(ov.grid_point(local), ov.selection?))
+    }
+
     /// `--pick-color`: end with the color under the active loupe, if it shows.
     fn pick_color(&mut self) {
         let preferences = self.preferences;
@@ -1163,6 +1231,7 @@ impl OverlayState {
                 &self.appearance,
                 self.hud_active,
                 active == Some(idx),
+                Editing::default(),
             );
         }
         for idx in configured {
@@ -1181,6 +1250,7 @@ impl OverlayState {
         let hud_active = self.hud_active;
         let perf = self.perf.as_mut();
         let frozen = self.frozen_globals.as_ref();
+        let editing = Editing::of(&self.editor, idx);
         if let Some(ov) = self.overlays.get_mut(idx) {
             ov.draw(
                 qh,
@@ -1191,6 +1261,7 @@ impl OverlayState {
                 appearance,
                 hud_active,
                 is_active,
+                editing,
                 perf,
             );
         }
@@ -1269,6 +1340,27 @@ impl OverlayState {
 
     fn apply_hud_command(&mut self, command: SessionCommand, qh: &QueueHandle<Self>) {
         match command {
+            SessionCommand::Annotate => {
+                if self.open_editor() {
+                    self.redraw_all(qh);
+                }
+            }
+            SessionCommand::Edit(editor::EditCommand::Back) => {
+                if self.editor.take().is_some() {
+                    for ov in &mut self.overlays {
+                        ov.hovered_button = None;
+                    }
+                    self.redraw_all(qh);
+                }
+            }
+            SessionCommand::Edit(command) => {
+                if let Some((idx, editor)) = &mut self.editor
+                    && editor.apply(command)
+                {
+                    let idx = *idx;
+                    self.redraw(idx, qh);
+                }
+            }
             SessionCommand::SetMode(mode) => {
                 self.activate_mode(mode, qh);
             }
@@ -1325,7 +1417,19 @@ impl OverlayState {
     }
 
     fn capture_or_error_command(&self) -> SessionCommand {
-        let Some(idx) = self.active_index() else {
+        let editor = self.editor.as_ref().map(|(_, editor)| editor);
+        editor::annotate(self.unannotated_capture_command(), editor)
+    }
+
+    /// The capture command, without the editor's shapes: from the overlay
+    /// the editor is open on, else the active one.
+    fn unannotated_capture_command(&self) -> SessionCommand {
+        let Some(idx) = self
+            .editor
+            .as_ref()
+            .map(|(idx, _)| *idx)
+            .or_else(|| self.active_index())
+        else {
             return SessionCommand::Capture;
         };
         let ov = &self.overlays[idx];
@@ -1352,20 +1456,31 @@ impl OutputOverlay {
         ly: f64,
         preferences: GraphicalPreferences,
         appearance: &Appearance,
+        editing: bool,
     ) -> bool {
-        let layout = render::toolbar_layout(
-            self.surface_w as usize,
-            self.surface_h as usize,
-            preferences,
-            self.frame_cursor,
-            appearance,
-        );
+        let layout = self.toolbar_layout(preferences, appearance, editing);
         let hovered = render::button_at(&layout, lx, ly);
         if hovered != self.hovered_button {
             self.hovered_button = hovered;
             true
         } else {
             false
+        }
+    }
+
+    /// The toolbar on this surface, in logical pixels: the editor's row while
+    /// the editor is open, else the HUD's.
+    fn toolbar_layout(
+        &self,
+        preferences: GraphicalPreferences,
+        appearance: &Appearance,
+        editing: bool,
+    ) -> Vec<render::ToolButton> {
+        let (lw, lh) = (self.surface_w as usize, self.surface_h as usize);
+        if editing {
+            render::editor_toolbar_layout(lw, lh, appearance)
+        } else {
+            render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance)
         }
     }
 
@@ -1640,6 +1755,7 @@ impl OutputOverlay {
         appearance: &Appearance,
         hud_active: bool,
         is_active: bool,
+        editing: Editing,
     ) -> Option<(usize, Scene)> {
         let scale = self.buffer_scale.max(1) as usize;
         let lw = self.surface_w as usize;
@@ -1665,7 +1781,7 @@ impl OutputOverlay {
         }
 
         let mut scene = if hud_active {
-            self.hud_scene(lw, lh, scale, preferences, appearance, is_active)
+            self.hud_scene(lw, lh, scale, preferences, appearance, is_active, editing)
         } else {
             Scene {
                 width: pw,
@@ -1686,14 +1802,19 @@ impl OutputOverlay {
                 label: None,
                 toolbar: None,
                 loupe: None,
+                annotations: None,
             }
         };
-        if !self.picking && (!hud_active || preferences.mode == CaptureMode::Area) {
-            scene.label = self.label_sprite(appearance, (pw, ph));
+        // The editor shows its shapes, not the size or the loupe.
+        let editor = editing.editor;
+        if editor.is_none() {
+            if !self.picking && (!hud_active || preferences.mode == CaptureMode::Area) {
+                scene.label = self.label_sprite(appearance, (pw, ph));
+            }
+            scene.loupe = self
+                .loupe_label(preferences, hud_active)
+                .and_then(|label| self.loupe_sprite(label, scale, appearance, (pw, ph)));
         }
-        scene.loupe = self
-            .loupe_label(preferences, hud_active)
-            .and_then(|label| self.loupe_sprite(label, scale, appearance, (pw, ph)));
 
         // Repaint a released buffer only where it differs from this frame.
         // Buffers persist across frames and remember what they show, so with
@@ -1720,8 +1841,8 @@ impl OutputOverlay {
             .as_ref()
             .filter(|_| scene.loupe.is_some())
             .map(|c| &c.pixmap);
-        for rect in scene::damage(frame.scene.as_ref(), &scene) {
-            scene::paint(pixels, &scene, toolbar, label, loupe, rect);
+        for rect in scene::damage_with(frame.scene.as_ref(), &scene, editor) {
+            scene::paint(pixels, &scene, toolbar, label, loupe, editor, rect);
         }
         frame.scene = Some(scene);
         Some((slot, scene))
@@ -1739,9 +1860,11 @@ impl OutputOverlay {
         appearance: &Appearance,
         hud_active: bool,
         is_active: bool,
+        editing: Editing,
         perf: Option<&mut PerfState>,
     ) {
-        let Some((slot, scene)) = self.paint(shm, preferences, appearance, hud_active, is_active)
+        let Some((slot, scene)) =
+            self.paint(shm, preferences, appearance, hud_active, is_active, editing)
         else {
             return;
         };
@@ -1780,7 +1903,7 @@ impl OutputOverlay {
         // Damage only what changed since the last committed frame.  A frame
         // that looks the same is still committed (it may answer a frame
         // callback or a discarded open frame), damaged whole as before.
-        let mut damage = scene::damage(self.committed.as_ref(), &scene);
+        let mut damage = scene::damage_with(self.committed.as_ref(), &scene, editing.editor);
         if damage.is_empty() {
             damage.push(scene.screen());
         }
@@ -1879,6 +2002,7 @@ impl OutputOverlay {
         preferences: GraphicalPreferences,
         appearance: &Appearance,
         is_active: bool,
+        editing: Editing,
     ) -> Scene {
         let pw = lw * scale;
         let ph = lh * scale;
@@ -1894,6 +2018,7 @@ impl OutputOverlay {
             label: None,
             toolbar: None,
             loupe: None,
+            annotations: None,
         };
         if preferences.mode == CaptureMode::Area {
             scene.background = colors.overlay;
@@ -1906,7 +2031,17 @@ impl OutputOverlay {
                 scale,
                 colors.selection_border,
             );
-            scene.guides = self.guides(preferences, true, colors.selection_border);
+            if let (Some(editor), Some(rect)) = (editing.editor, self.buffer_selection()) {
+                let (x, y, w, h) = rect;
+                let (x, y) = (x as usize, y as usize);
+                scene.annotations = Some(Annotations {
+                    rect: Rect::new(x, y, x + w as usize, y + h as usize),
+                    crop: editor.crop(),
+                    revision: editor.revision(),
+                });
+            } else {
+                scene.guides = self.guides(preferences, true, colors.selection_border);
+            }
         } else if preferences.mode == CaptureMode::Window {
             if let Some(rect) = self.highlighted_window {
                 scene.highlight = window_highlight_outline(
@@ -1944,11 +2079,12 @@ impl OutputOverlay {
                 && c.font_key == *appearance.font_key()
                 && c.scale == scale
                 && c.hovered == self.hovered_button
+                && c.editing == editing.toolbar
                 && c.lw == lw
                 && c.lh == lh
         });
         if !cache_hit {
-            let layout = render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance);
+            let layout = self.toolbar_layout(preferences, appearance, editing.toolbar);
             self.toolbar_generation += 1;
             let generation = self.toolbar_generation;
             self.toolbar_cache = render::render_toolbar(
@@ -1964,6 +2100,7 @@ impl OutputOverlay {
                 font_key: appearance.font_key().clone(),
                 scale,
                 hovered: self.hovered_button,
+                editing: editing.toolbar,
                 lw,
                 lh,
                 pixmap,
@@ -2208,6 +2345,33 @@ pub(crate) fn output_guides(
         scale as usize,
         color,
     )
+}
+
+/// How far from a shape's stroke a press still grabs it, in logical pixels.
+const GRAB_TOLERANCE: f64 = 6.0;
+
+/// The editor's grab tolerance in grid pixels, for a `grid_w`-wide grid on a
+/// `surface_w`-wide surface: as easy to grab at any scale.
+fn editor_tolerance(grid_w: u32, surface_w: u32) -> i32 {
+    if surface_w == 0 {
+        return GRAB_TOLERANCE as i32;
+    }
+    (GRAB_TOLERANCE * f64::from(grid_w) / f64::from(surface_w)).round() as i32
+}
+
+/// A point on the selection grid in the crop pixels of the `selection` the
+/// editor is open on.
+fn crop_point(point: (f64, f64), selection: SelectionRect) -> (i32, i32) {
+    (
+        point.0.round() as i32 - selection.0 as i32,
+        point.1.round() as i32 - selection.1 as i32,
+    )
+}
+
+/// The crop size the editor opens on: a confirmed area, not being dragged.
+fn editor_crop(selection: Option<SelectionRect>, selecting: bool) -> Option<(u32, u32)> {
+    let (_, _, w, h) = selection.filter(|r| !selecting && r.2 > 0 && r.3 > 0)?;
+    Some((w, h))
 }
 
 /// The selection rectangle `draw_selection` paints: the in-progress drag when
@@ -2629,6 +2793,13 @@ impl KeyboardHandler for OverlayState {
             }
             return;
         }
+        if self.hud_active && self.editor.is_some() {
+            if let Some(command) = editor::session_key(event.keysym, self.modifiers) {
+                self.perf_input(InputKind::Key);
+                self.apply_hud_command(command, qh);
+            }
+            return;
+        }
         if matches!(event.keysym, Keysym::m | Keysym::M) {
             if self.hud_active {
                 self.perf_input(InputKind::Key);
@@ -2666,6 +2837,10 @@ impl KeyboardHandler for OverlayState {
                     self.perf_input(InputKind::Key);
                     self.redraw_all(qh);
                 }
+            }
+            Keysym::e | Keysym::E if self.preferences.mode == CaptureMode::Area => {
+                self.perf_input(InputKind::Key);
+                self.apply_hud_command(SessionCommand::Annotate, qh);
             }
             Keysym::x | Keysym::X => {
                 let preferences = self.preferences;
@@ -2821,17 +2996,27 @@ impl PointerHandler for OverlayState {
                     if self.hud_active {
                         let mode = self.preferences.mode;
                         if button == 0x110 {
-                            let mut layout = render::toolbar_layout(
-                                self.overlays[idx].surface_w as usize,
-                                self.overlays[idx].surface_h as usize,
+                            let mut layout = self.overlays[idx].toolbar_layout(
                                 self.preferences,
-                                self.overlays[idx].frame_cursor,
                                 &self.appearance,
+                                self.editor.is_some(),
                             );
                             if let Some(button_idx) = render::button_at(&layout, lx, ly) {
                                 let command = layout.swap_remove(button_idx).command;
                                 self.perf_input(InputKind::HudPress);
                                 self.apply_hud_command(command, qh);
+                                return;
+                            }
+                            if self.editor.is_some() {
+                                // The editor draws on its own output only.
+                                if let Some(point) = self.editor_point(idx, (lx, ly))
+                                    && let Some((editing, editor)) = &mut self.editor
+                                    && *editing == idx
+                                {
+                                    editor.press(point);
+                                    self.perf_input(InputKind::HudPress);
+                                    self.redraw(idx, qh);
+                                }
                                 return;
                             }
                             if mode == CaptureMode::Area {
@@ -2913,6 +3098,18 @@ impl PointerHandler for OverlayState {
                     }
                 }
                 PointerEventKind::Release { button, .. } => {
+                    if button == 0x110 && self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging())
+                    {
+                        let point = self.editor_point(idx, (lx, ly));
+                        if let Some((editing, editor)) = &mut self.editor {
+                            match point {
+                                Some(point) => editor.release(point),
+                                None => editor.cancel_drag(),
+                            }
+                            pending_redraw[*editing] = true;
+                        }
+                        continue;
+                    }
                     if button == 0x110 && self.overlays[idx].selecting {
                         let drew = matches!(self.overlays[idx].area_drag, Some(AreaDrag::Drawing));
                         {
@@ -2947,6 +3144,19 @@ impl PointerHandler for OverlayState {
                             self.redraw(idx, qh);
                         }
                         return;
+                    }
+                }
+                PointerEventKind::Motion { .. }
+                    if self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging()) =>
+                {
+                    if let Some(point) = self.editor_point(idx, (lx, ly))
+                        && let Some((editing, editor)) = &mut self.editor
+                    {
+                        let before = editor.revision();
+                        editor.motion(point);
+                        if editor.revision() != before {
+                            pending_redraw[*editing] = true;
+                        }
                     }
                 }
                 PointerEventKind::Motion { .. } if self.overlays[idx].selecting => {
@@ -2994,7 +3204,14 @@ impl PointerHandler for OverlayState {
                 PointerEventKind::Motion { .. } if self.hud_active => {
                     let preferences = self.preferences;
                     let mut changed = false;
-                    if self.overlays[idx].update_hover(lx, ly, preferences, &self.appearance) {
+                    let editing = self.editor.is_some();
+                    if self.overlays[idx].update_hover(
+                        lx,
+                        ly,
+                        preferences,
+                        &self.appearance,
+                        editing,
+                    ) {
                         changed = true;
                     }
                     if preferences.mode == CaptureMode::Window {
@@ -3184,6 +3401,7 @@ mod tests {
                     rect: (10, 20, 30, 40),
                     surface_size: (2880, 1800),
                     output_name: Some("eDP-1".to_string()),
+                    annotations: Vec::new(),
                 },
                 GraphicalPreferences {
                     output: OutputDestination::Clipboard,
@@ -3630,6 +3848,7 @@ mod tests {
                     rect: (10, 20, 30, 40),
                     surface_size: (800, 600),
                     output_name: Some("eDP-1".to_string()),
+                    annotations: Vec::new(),
                 },
                 preferences,
             )
@@ -3704,9 +3923,10 @@ mod tests {
             label: None,
             toolbar: None,
             loupe: None,
+            annotations: None,
         };
         let mut pixels = vec![0xdead_beef; w * h];
-        scene::paint(&mut pixels, &scene, None, None, None, scene.screen());
+        scene::paint(&mut pixels, &scene, None, None, None, None, scene.screen());
         pixels
     }
 
@@ -3958,10 +4178,36 @@ mod tests {
                     rect: (35, 20, 80, 50),
                     surface_size: (200, 120),
                     output_name: Some("eDP-1".to_string()),
+                    annotations: Vec::new(),
                 },
                 preferences,
             )
         );
+    }
+
+    #[test]
+    fn the_grab_tolerance_is_six_logical_pixels_on_the_grid() {
+        assert_eq!(editor_tolerance(1920, 1920), 6);
+        assert_eq!(editor_tolerance(3840, 1920), 12);
+        assert_eq!(editor_tolerance(2880, 1920), 9);
+        assert_eq!(editor_tolerance(0, 0), 6);
+    }
+
+    #[test]
+    fn editor_points_are_relative_to_the_selection() {
+        assert_eq!(crop_point((110.4, 52.6), (100, 40, 300, 200)), (10, 13));
+        assert_eq!(crop_point((90.0, 30.0), (100, 40, 300, 200)), (-10, -10));
+    }
+
+    #[test]
+    fn the_editor_opens_only_on_a_confirmed_area() {
+        assert_eq!(
+            editor_crop(Some((10, 10, 300, 200)), false),
+            Some((300, 200))
+        );
+        assert_eq!(editor_crop(Some((10, 10, 300, 200)), true), None);
+        assert_eq!(editor_crop(Some((10, 10, 0, 200)), false), None);
+        assert_eq!(editor_crop(None, false), None);
     }
 }
 
@@ -4034,6 +4280,7 @@ mod hotpath_profile {
                 generation: 1,
             }),
             loupe: None,
+            annotations: None,
         };
         let after = Scene {
             selection: selection_outline(
@@ -4050,7 +4297,7 @@ mod hotpath_profile {
         let pixmap = toolbar.as_ref().map(|(pixmap, _, _)| pixmap);
         for (old, new) in [(None, &before), (Some(&before), &after)] {
             for rect in scene::damage(old, new) {
-                scene::paint(&mut pixels, new, pixmap, None, None, rect);
+                scene::paint(&mut pixels, new, pixmap, None, None, None, rect);
             }
         }
 
@@ -4085,6 +4332,7 @@ mod hotpath_profile {
                 rect,
                 surface_size: (lw as u32, lh as u32),
                 output_name: Some("eDP-1".to_string()),
+                annotations: Vec::new(),
             },
         )
         .unwrap();
