@@ -17,7 +17,7 @@ use crate::appearance::Appearance;
 use crate::open::WindowRect;
 use crate::perf;
 use crate::scene::{self, Rect, Scene};
-use crate::selection::{self, KeyModifiers};
+use crate::selection::{self, KeyModifiers, LastRegion};
 use crate::session::GraphicalPreferences;
 use crate::{LogicalOutput, OutputSnapshot};
 use anyhow::{Context, Result, bail};
@@ -257,13 +257,15 @@ impl X11 {
     }
 
     /// Show the overlay over `snapshots` until the user finishes.  With
-    /// `measure` it cancels itself once it is on screen.
+    /// `measure` it cancels itself once it is on screen.  `last_region` is the
+    /// area captured last, for `r` and the Shift drag.
     pub fn run_overlay(
         &self,
         purpose: Purpose,
         appearance: Appearance,
         snapshots: &[OutputSnapshot],
         window_rects: Vec<WindowRect>,
+        last_region: Option<LastRegion>,
         measure: bool,
     ) -> Result<(Outcome, Option<GraphicalPreferences>)> {
         let pointer = self.conn.query_pointer(self.screen.root)?.reply()?;
@@ -282,7 +284,8 @@ impl X11 {
             window_rects,
             (i32::from(pointer.root_x), i32::from(pointer.root_y)),
         )
-        .with_frames(snapshots.iter().map(|snapshot| &snapshot.image).collect());
+        .with_frames(snapshots.iter().map(|snapshot| &snapshot.image).collect())
+        .with_last_region(last_region);
         let keyboard = Keyboard::load(&self.conn)?;
         let mut windows = snapshots
             .iter()

@@ -32,6 +32,7 @@ mod x11;
 use frame::{FrozenFrame, RawFrame};
 use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
 use open::{CaptureSignal, OpenGate};
+use selection::LastRegion;
 use session::{
     AreaSelection, CaptureSession, FullScreenSelection, GraphicalFormat, GraphicalPreferences,
     OutputDestination, SaveLocationChoice, SessionCommand, SessionOutcome, WindowSelection,
@@ -60,6 +61,10 @@ struct Cli {
     /// Capture a region by coordinates: x,y,WxH (e.g. 100,200,800x600)
     #[arg(long)]
     region: Option<String>,
+
+    /// Capture the area captured last again, on the same monitor
+    #[arg(long)]
+    last_region: bool,
 
     /// Screenshot directory (default: XDG_SCREENSHOTS_DIR or ~/Pictures)
     dir: Option<PathBuf>,
@@ -297,6 +302,12 @@ fn main() -> Result<()> {
         return save_screenshot(&img, how, &shot_dir, &cli.format);
     }
 
+    if cli.last_region {
+        let _profile = profile_scope("crabture::last_region");
+        let img = capture_last_region()?;
+        return save_screenshot(&img, how, &shot_dir, &cli.format);
+    }
+
     if let Some(ref region) = cli.region {
         let kind = parse_region(region)?;
         let img = capture(kind)?;
@@ -348,7 +359,8 @@ fn cli_intent(cli: &Cli) -> CliIntent {
     if cli.pick_color {
         return CliIntent::PickColor;
     }
-    if cli.select || cli.region.is_some() || cli.instant || cli.monitor.is_some() {
+    if cli.select || cli.last_region || cli.region.is_some() || cli.instant || cli.monitor.is_some()
+    {
         return CliIntent::DirectCapture;
     }
     CliIntent::GraphicalDefault
@@ -415,18 +427,26 @@ fn run_graphical_screenshot_ui(measure: bool) -> Result<()> {
     let mut session = CaptureSession::with_preferences(preferences);
 
     let mut capture = None;
-    let hud = overlay::run_screenshot_hud(session.preferences(), gate, appearance, measure, || {
-        // Without a finished copy the signal is dropped, which counts as
-        // a failed capture.
-        capture = Some(thread::spawn(move || {
-            let mut signal = Some(signal);
-            capture_all_outputs(preferences.cursor, |frozen| {
-                if let Some(signal) = signal.take() {
-                    signal.finish(Some(frozen));
-                }
-            })
-        }));
-    });
+    let last_region = load_last_region();
+    let hud = overlay::run_screenshot_hud(
+        session.preferences(),
+        gate,
+        appearance,
+        last_region,
+        measure,
+        || {
+            // Without a finished copy the signal is dropped, which counts as
+            // a failed capture.
+            capture = Some(thread::spawn(move || {
+                let mut signal = Some(signal);
+                capture_all_outputs(preferences.cursor, |frozen| {
+                    if let Some(signal) = signal.take() {
+                        signal.finish(Some(frozen));
+                    }
+                })
+            }));
+        },
+    );
     let Some(capture) = capture else {
         // The HUD failed before it could start the capture.
         hud.context("graphical UI failed")?;
@@ -457,6 +477,7 @@ fn run_x11_screenshot_ui(measure: bool) -> Result<()> {
         load_runtime_appearance(),
         &snapshots,
         window_rects.clone(),
+        load_last_region(),
         measure,
     )?;
     if let Some(shown) = shown {
@@ -491,6 +512,7 @@ fn finish_graphical_session(
         SessionOutcome::CaptureArea(selection, preferences) => {
             save_graphical_preferences(&preferences).ok();
             let img = selected_area_image(snapshots, &selection)?;
+            remember_last_region(&selection);
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureWindow(selection, preferences) => {
@@ -560,6 +582,30 @@ fn preferences_path() -> PathBuf {
         .unwrap_or_else(|| home().join(".config"))
         .join("crabture")
         .join("preferences")
+}
+
+/// The area captured last, kept apart from the preferences so a crabture
+/// that does not know it still reads them.
+fn last_region_path() -> PathBuf {
+    preferences_path().with_file_name("last_region")
+}
+
+#[hotpath::measure]
+fn load_last_region() -> Option<LastRegion> {
+    LastRegion::parse(&fs::read_to_string(last_region_path()).ok()?)
+}
+
+/// Keep an area capture for `r` and `--last-region`.  Best effort: a capture
+/// does not fail because its area could not be stored.
+fn remember_last_region(selection: &AreaSelection) {
+    let Some(last) = LastRegion::from_selection(selection) else {
+        return;
+    };
+    let path = last_region_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    fs::write(path, last.serialize()).ok();
 }
 
 #[hotpath::measure]
@@ -898,8 +944,9 @@ fn select_area() -> Result<image::RgbaImage> {
     }
     let appearance = load_runtime_appearance();
     let cursor = load_graphical_preferences().unwrap_or_default().cursor;
+    let last_region = load_last_region();
     select_frozen(
-        |gate, start| overlay::run_selection_overlay(appearance, gate, start),
+        |gate, start| overlay::run_selection_overlay(appearance, gate, last_region, start),
         move |signal| {
             let mut signal = Some(signal);
             capture_all_outputs(cursor, |frozen| {
@@ -964,6 +1011,7 @@ fn pick_color() -> Result<String> {
             load_runtime_appearance(),
             &snapshots,
             Vec::new(),
+            None,
             false,
         )?;
         return match outcome {
@@ -997,6 +1045,7 @@ fn select_x11_area() -> Result<image::RgbaImage> {
         load_runtime_appearance(),
         &snapshots,
         Vec::new(),
+        load_last_region(),
         false,
     )?;
     match outcome {
@@ -1013,14 +1062,52 @@ fn selection_image(
     (selection, surface_size, output_name): overlay::OverlayResult,
 ) -> Result<image::RgbaImage> {
     let rect = selection.context("selection cancelled")?;
+    let selection = AreaSelection {
+        rect,
+        surface_size,
+        output_name,
+    };
+    let img = selected_area_image(snapshots, &selection)?;
+    remember_last_region(&selection);
+    Ok(img)
+}
+
+/// Crop the last region out of the frozen screen, on the output it was
+/// captured on.  Unlike a fresh selection it never falls back to another
+/// output: the area would mean something else there.
+#[hotpath::measure]
+fn last_region_image(snapshots: &[OutputSnapshot], last: &LastRegion) -> Result<image::RgbaImage> {
+    if !snapshots
+        .iter()
+        .any(|snap| snap.logical.name == last.output)
+    {
+        bail!(
+            "the last region was on output {}, which is not connected now",
+            last.output
+        );
+    }
     selected_area_image(
         snapshots,
         &AreaSelection {
-            rect,
-            surface_size,
-            output_name,
+            rect: last.rect,
+            surface_size: last.surface,
+            output_name: Some(last.output.clone()),
         },
     )
+}
+
+/// `--last-region`: freeze the screen and crop the area captured last out of
+/// it, with no overlay.
+fn capture_last_region() -> Result<image::RgbaImage> {
+    let last = load_last_region()
+        .context("no last region yet: capture an area with the HUD or --select first")?;
+    let cursor = load_graphical_preferences().unwrap_or_default().cursor;
+    let snapshots = if detect_backend()? == Backend::X11 {
+        X11::connect()?.capture_outputs(cursor)?
+    } else {
+        capture_all_outputs(cursor, |_| {})?
+    };
+    last_region_image(&snapshots, &last)
 }
 
 #[hotpath::measure]
@@ -2962,5 +3049,42 @@ mod tests {
                 GraphicalPreferences::default()
             )
         );
+    }
+
+    fn last_region_on(output: &str) -> LastRegion {
+        LastRegion {
+            output: output.to_string(),
+            rect: (10, 20, 30, 40),
+            surface: (100, 100),
+        }
+    }
+
+    #[test]
+    fn last_region_flag_is_a_direct_capture() {
+        let cli = Cli::try_parse_from(["crabture", "--last-region", "--copy"]).expect("valid cli");
+        assert!(cli.last_region && cli.copy);
+        assert_eq!(cli_intent(&cli), CliIntent::DirectCapture);
+    }
+
+    #[test]
+    fn the_last_region_is_cropped_from_its_own_output() {
+        let mut second = image::RgbaImage::from_pixel(200, 200, image::Rgba([0, 0, 0, 255]));
+        // The region on a 2x output: its top-left pixel is at (20, 40).
+        second.put_pixel(20, 40, image::Rgba([255, 0, 0, 255]));
+        let snapshots = vec![
+            snapshot("eDP-1", 0, 0, image::RgbaImage::new(100, 100)),
+            snapshot("DP-1", 100, 0, second),
+        ];
+        let img = last_region_image(&snapshots, &last_region_on("DP-1")).expect("cropped");
+        assert_eq!(img.dimensions(), (60, 80));
+        assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn the_last_region_fails_when_its_output_is_gone() {
+        let snapshots = vec![snapshot("eDP-1", 0, 0, image::RgbaImage::new(100, 100))];
+        let err = last_region_image(&snapshots, &last_region_on("DP-1"))
+            .expect_err("no fallback to another output");
+        assert!(err.to_string().contains("DP-1"), "{err}");
     }
 }

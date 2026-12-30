@@ -27,7 +27,8 @@ unless redirected with `HOTPATH_OUTPUT_FORMAT=json` and
 `HOTPATH_OUTPUT_PATH=<file>`.
 
 Only overlay runs are profiled: the guards sit on the graphical HUD (default,
-`--measure`), `--select` and `--pick-color` entry points in `main.rs`, after the clipboard
+`--measure`), `--select`, `--pick-color` and `--last-region` (which shows no
+overlay, but has a latency budget) entry points in `main.rs`, after the clipboard
 daemon and `--list-monitors` branches, so those print no report.
 
 Build the profiling binary into its own target directory so it does not

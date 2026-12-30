@@ -18,7 +18,7 @@ use crate::open::{CaptureDone, OpenGate, WindowRect};
 use crate::perf::{self, InputKind, InputProbe, OpenProbe};
 use crate::render;
 use crate::scene::{self, Crosshair, Guides, Outline, Rect, Scene, Sprite};
-use crate::selection::{self, KeyEffect, KeyModifiers, SizeEntry};
+use crate::selection::{self, KeyEffect, KeyModifiers, LastRegion, SizeEntry};
 use crate::session::{
     AreaSelection, CaptureMode, FullScreenSelection, GraphicalPreferences, SessionCommand,
     WindowSelection,
@@ -337,14 +337,16 @@ pub(crate) fn shortcut_session_command(
 ///
 /// As in [`run_screenshot_hud`], `start_capture` starts the freeze capture
 /// that opens `gate`, once the surfaces are set up, and the overlay shows the
-/// frames it copied.
+/// frames it copied.  A Shift drag keeps the ratio of `last_region`, the
+/// area captured last, or draws a square without one.
 #[hotpath::measure]
 pub fn run_selection_overlay(
     appearance: Appearance,
     gate: OpenGate,
+    last_region: Option<LastRegion>,
     start_capture: impl FnOnce(),
 ) -> Result<OverlayResult> {
-    let state = run_legacy_overlay(appearance, gate, start_capture, false)?;
+    let state = run_legacy_overlay(appearance, gate, start_capture, false, last_region)?;
     Ok(if state.cancelled {
         (None, (0, 0), None)
     } else {
@@ -362,7 +364,7 @@ pub fn run_pick_overlay(
     gate: OpenGate,
     start_capture: impl FnOnce(),
 ) -> Result<Option<String>> {
-    let state = run_legacy_overlay(appearance, gate, start_capture, true)?;
+    let state = run_legacy_overlay(appearance, gate, start_capture, true, None)?;
     Ok(state.picked.filter(|_| !state.cancelled))
 }
 
@@ -372,6 +374,7 @@ fn run_legacy_overlay(
     gate: OpenGate,
     start_capture: impl FnOnce(),
     picking: bool,
+    last_region: Option<LastRegion>,
 ) -> Result<OverlayState> {
     let (surface, namespace) = if picking {
         ("pick", "crabture-pick")
@@ -424,6 +427,7 @@ fn run_legacy_overlay(
         perf,
         modifiers: KeyModifiers::default(),
         size_entry: SizeEntry::default(),
+        last_region,
         exit: false,
         cancelled: false,
     };
@@ -469,11 +473,15 @@ fn run_legacy_overlay(
 /// `start_capture` starts the freeze capture that opens `gate`.  It is called
 /// once the surfaces are set up, because the compositor answers nothing while
 /// it copies the screen, and that time is better spent painting.
+///
+/// `last_region`, the area captured last, is what `r` brings back and whose
+/// ratio a Shift drag keeps.
 #[hotpath::measure]
 pub fn run_screenshot_hud(
     default_preferences: GraphicalPreferences,
     gate: OpenGate,
     appearance: Appearance,
+    last_region: Option<LastRegion>,
     measure: bool,
     start_capture: impl FnOnce(),
 ) -> Result<(SessionCommand, GraphicalPreferences)> {
@@ -520,6 +528,7 @@ pub fn run_screenshot_hud(
         perf,
         modifiers: KeyModifiers::default(),
         size_entry: SizeEntry::default(),
+        last_region,
         exit: false,
         cancelled: false,
     };
@@ -873,6 +882,9 @@ struct OverlayState {
     modifiers: KeyModifiers,
     /// The exact size being typed for the selection.
     size_entry: SizeEntry,
+    /// The area captured last: `r` brings it back, and a Shift drag keeps
+    /// its ratio.
+    last_region: Option<LastRegion>,
     exit: bool,
     cancelled: bool,
 }
@@ -1051,6 +1063,36 @@ impl OverlayState {
             ov.typing = if other == idx { typing } else { None };
         }
         self.perf_input(InputKind::Key);
+        true
+    }
+
+    /// `r`: bring back the area captured last, on its output, in place of any
+    /// selection.  Returns whether it did; not when that output is gone.
+    fn restore_last_region(&mut self) -> bool {
+        let Some(last) = &self.last_region else {
+            return false;
+        };
+        if self.overlays.iter().any(|ov| ov.selecting) {
+            return false;
+        }
+        // An output not configured yet has no grid to put the region on.
+        let outputs = self.overlays.iter().map(|ov| {
+            let configured = ov.grid.0 > 0 && ov.grid.1 > 0;
+            let name = ov.output_name.as_deref().filter(|_| configured);
+            (name.unwrap_or_default(), ov.grid)
+        });
+        let Some((idx, rect)) = selection::restore_target(last, outputs) else {
+            return false;
+        };
+        self.size_entry.clear();
+        for ov in &mut self.overlays {
+            ov.typing = None;
+            ov.selection = None;
+            ov.start = None;
+            ov.current = None;
+            ov.area_drag = None;
+        }
+        self.overlays[idx].selection = Some(rect);
         true
     }
 
@@ -2577,6 +2619,12 @@ impl KeyboardHandler for OverlayState {
                 self.hud_result = Some(self.capture_or_error_command());
                 self.exit = true;
             }
+            Keysym::r | Keysym::R if self.preferences.mode == CaptureMode::Area => {
+                if self.restore_last_region() {
+                    self.perf_input(InputKind::Key);
+                    self.redraw_all(qh);
+                }
+            }
             Keysym::x | Keysym::X => {
                 let preferences = self.preferences;
                 if let Some(color) = self
@@ -2853,11 +2901,22 @@ impl PointerHandler for OverlayState {
                     }
                 }
                 PointerEventKind::Motion { .. } if self.overlays[idx].selecting => {
+                    let ratio = self
+                        .modifiers
+                        .shift
+                        .then(|| selection::locked_ratio(self.last_region.as_ref()));
                     let ov = &mut self.overlays[idx];
                     let surface_size = ov.grid;
                     let (lx, ly) = ov.grid_point((lx, ly));
                     match ov.area_drag {
-                        Some(AreaDrag::Drawing) => ov.current = Some((lx, ly)),
+                        Some(AreaDrag::Drawing) => {
+                            ov.current = Some(match (ratio, ov.start) {
+                                (Some(ratio), Some(start)) => {
+                                    selection::lock_aspect(start, (lx, ly), ratio, surface_size)
+                                }
+                                _ => (lx, ly),
+                            });
+                        }
                         Some(AreaDrag::Moving {
                             original,
                             pointer_start,
