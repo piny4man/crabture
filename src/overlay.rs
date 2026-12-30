@@ -1207,7 +1207,12 @@ impl OverlayState {
         let ov = &self.overlays[idx];
         let tolerance = editor_tolerance(ov.grid.0, ov.surface_w);
         let palette = editor::palette(&self.appearance.colors);
-        self.editor = Some((idx, Editor::new(crop, tolerance).with_palette(palette)));
+        let mut editor = Editor::new(crop, tolerance).with_palette(palette);
+        // The frame and the selection share the grid of physical pixels.
+        if let (Some(pixels), Some(selection)) = (&ov.pixels, ov.selection) {
+            editor = editor.with_backdrop(pixels.backdrop(selection));
+        }
+        self.editor = Some((idx, editor));
         true
     }
 

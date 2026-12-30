@@ -5,7 +5,7 @@
 //! pixels (physical divided by the integer UI scale), like on Wayland.
 
 use crate::appearance::Appearance;
-use crate::editor::{self, EditCommand, Editor};
+use crate::editor::{self, Backdrop, EditCommand, Editor};
 use crate::loupe;
 use crate::open::WindowRect;
 use crate::overlay::{
@@ -255,13 +255,23 @@ impl<'a> Ui<'a> {
         else {
             return;
         };
-        let Some((_, _, w, h)) = self.panels[idx].selection.filter(|r| r.2 > 0 && r.3 > 0) else {
+        let Some((x, y, w, h)) = self.panels[idx].selection.filter(|r| r.2 > 0 && r.3 > 0) else {
             return;
         };
         self.size_entry.clear();
         let tolerance = GRAB_TOLERANCE * self.scale as i32;
-        let editor =
+        let mut editor =
             Editor::new((w, h), tolerance).with_palette(editor::palette(&self.appearance.colors));
+        if let Some(frame) = self.frames.get(idx) {
+            let (fw, fh) = frame.dimensions();
+            if x + w <= fw && y + h <= fh {
+                editor = editor.with_backdrop(Backdrop::read(w, h, |row, x0, out| {
+                    for (i, px) in out.iter_mut().enumerate() {
+                        *px = rgb(frame, x as usize + x0 + i, y as usize + row);
+                    }
+                }));
+            }
+        }
         self.editor = Some((idx, editor));
     }
 
@@ -1801,6 +1811,18 @@ mod tests {
         ui.key_pressed(Keysym::Delete);
         assert!(ui.editor(0).unwrap().shapes().is_empty());
         assert_eq!(ui.outcome(), None);
+    }
+
+    #[test]
+    fn the_editor_redacts_from_the_frozen_crop() {
+        let (left, right) = (frame((150, 120), [10, 20, 30]), frame((0, 0), [0; 3]));
+        let mut ui = ui(Purpose::Hud(prefs(CaptureMode::Area))).with_frames(vec![&left, &right]);
+        drag(&mut ui, (100, 100), (400, 300));
+        ui.key_pressed(Keysym::e);
+        let backdrop = ui.editor(0).unwrap().backdrop().expect("a backdrop");
+        assert_eq!((backdrop.width, backdrop.height), (300, 200));
+        assert_eq!(backdrop.at(50, 20), 0x0a141e);
+        assert_eq!(backdrop.at(0, 0), 0);
     }
 
     #[test]

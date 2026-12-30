@@ -5,6 +5,7 @@
 //! before anything may appear on screen.  The overlay shows the copy itself,
 //! as a [`FrozenFrame`], so the screen it draws over is the one captured.
 
+use crate::redact::Backdrop;
 use anyhow::{Context, Result};
 use image::RgbaImage;
 use libwayshot_xcap::{WayshotConnection, output::OutputInfo};
@@ -78,6 +79,40 @@ impl FrozenFrame {
         let bytes = bytes
             .get_mut(..out.len() * 4)
             .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.read_into(y, x0, bytes, out)
+    }
+
+    /// The pixels of `(x, y, w, h)`, for the editor's redaction boxes, one
+    /// read a row; a row that cannot be read is black.
+    pub fn backdrop(&self, (x, y, w, h): (u32, u32, u32, u32)) -> Backdrop {
+        let (w, h) = (
+            w.min(self.width.saturating_sub(x)),
+            h.min(self.height.saturating_sub(y)),
+        );
+        let mut pixels = vec![0u32; w as usize * h as usize];
+        let mut bytes = vec![0u8; w as usize * 4];
+        for (row, out) in pixels.chunks_exact_mut(w.max(1) as usize).enumerate() {
+            let sy = y as usize + row;
+            if self.read_into(sy, x as usize, &mut bytes, out).is_err() {
+                out.fill(0);
+            }
+        }
+        Backdrop {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+
+    /// Read `out.len()` pixels of row `y` from `x0` through `bytes`, four
+    /// bytes a pixel.
+    fn read_into(
+        &self,
+        y: usize,
+        x0: usize,
+        bytes: &mut [u8],
+        out: &mut [u32],
+    ) -> std::io::Result<()> {
         let offset = y as u64 * u64::from(self.stride) + x0 as u64 * 4;
         self.memory.read_exact_at(bytes, offset)?;
         let rgba = self.format == wl_shm::Format::Xbgr8888;
@@ -220,6 +255,24 @@ mod tests {
         assert_eq!(
             rgba.frozen("DP-1").unwrap().format,
             wl_shm::Format::Xbgr8888
+        );
+    }
+
+    #[test]
+    fn a_backdrop_is_the_crop_of_the_frozen_frame() {
+        // Two rows of three pixels, padded to a 16 byte stride.
+        let bytes = [
+            1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 99, 99, 99, 99, //
+            10, 11, 12, 0, 13, 14, 15, 0, 16, 17, 18, 0, 99, 99, 99, 99,
+        ];
+        let frozen = frame(&bytes, 3, 2, 16, PixelOrder::Bgra)
+            .frozen("DP-1")
+            .unwrap();
+        let backdrop = frozen.backdrop((1, 0, 2, 2));
+        assert_eq!((backdrop.width, backdrop.height), (2, 2));
+        assert_eq!(
+            backdrop.region(0, 0, 2, 2),
+            [0x060504, 0x090807, 0x0f0e0d, 0x121110]
         );
     }
 
