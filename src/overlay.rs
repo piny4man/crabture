@@ -36,7 +36,8 @@ use smithay_client_toolkit::{
         Capability, SeatHandler, SeatState,
         keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{
-            PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager,
+            AxisScroll, PointerEvent, PointerEventKind, PointerHandler,
+            cursor_shape::CursorShapeManager,
         },
     },
     shell::{
@@ -460,6 +461,7 @@ fn run_legacy_overlay(
         size_entry: SizeEntry::default(),
         last_region,
         editor: None,
+        wheel: 0.0,
         exit: false,
         cancelled: false,
     };
@@ -562,6 +564,7 @@ pub fn run_screenshot_hud(
         size_entry: SizeEntry::default(),
         last_region,
         editor: None,
+        wheel: 0.0,
         exit: false,
         cancelled: false,
     };
@@ -722,6 +725,25 @@ impl PerfState {
 
 /// The legacy overlay's backdrop: dimmed for `--select`, clear for
 /// `--pick-color`, so the colors seen are the colors picked.
+/// Whole wheel notches in `vertical`, up positive, with the part of a notch
+/// left over kept in `accumulated` for the next event.  A notch is 120
+/// high-resolution units, else one discrete step, else 10 pixels of a
+/// touchpad's travel.
+fn wheel_steps(accumulated: &mut f64, vertical: AxisScroll) -> i32 {
+    let notches = if vertical.value120 != 0 {
+        f64::from(vertical.value120) / 120.0
+    } else if vertical.discrete != 0 {
+        f64::from(vertical.discrete)
+    } else {
+        vertical.absolute / 10.0
+    };
+    // Wayland's axis grows downward.
+    *accumulated -= notches;
+    let steps = accumulated.trunc();
+    *accumulated -= steps;
+    steps as i32
+}
+
 fn legacy_background(picking: bool, colors: &ColorSet) -> u32 {
     if picking { CLEAR_PIXEL } else { colors.overlay }
 }
@@ -729,8 +751,9 @@ fn legacy_background(picking: bool, colors: &ColorSet) -> u32 {
 /// What the annotation editor puts on one overlay's frame.
 #[derive(Clone, Copy, Default)]
 struct Editing<'a> {
-    /// The editor is open, on any overlay: the toolbar is its row.
-    toolbar: bool,
+    /// The editor is open, on any overlay: the toolbar is its row, showing
+    /// these tools.
+    toolbar: Option<editor::Tools>,
     /// The editor, when it is open on this overlay's area.
     editor: Option<&'a Editor>,
 }
@@ -738,7 +761,7 @@ struct Editing<'a> {
 impl<'a> Editing<'a> {
     fn of(editor: &'a Option<(usize, Editor)>, idx: usize) -> Self {
         Editing {
-            toolbar: editor.is_some(),
+            toolbar: editor.as_ref().map(|(_, editor)| editor.tools()),
             editor: editor
                 .as_ref()
                 .filter(|(editing, _)| *editing == idx)
@@ -756,8 +779,8 @@ struct ToolbarCache {
     font_key: FontKey,
     scale: usize,
     hovered: Option<usize>,
-    /// Whether this is the editor's row.
-    editing: bool,
+    /// The editor's tools, when this is its row.
+    editing: Option<editor::Tools>,
     lw: usize,
     lh: usize,
     pixmap: tiny_skia::Pixmap,
@@ -943,6 +966,8 @@ struct OverlayState {
     last_region: Option<LastRegion>,
     /// The annotation editor, open on the area selected on that overlay.
     editor: Option<(usize, Editor)>,
+    /// Wheel travel not yet a whole notch, in notches.
+    wheel: f64,
     exit: bool,
     cancelled: bool,
 }
@@ -1175,7 +1200,8 @@ impl OverlayState {
         }
         let ov = &self.overlays[idx];
         let tolerance = editor_tolerance(ov.grid.0, ov.surface_w);
-        self.editor = Some((idx, Editor::new(crop, tolerance)));
+        let palette = editor::palette(&self.appearance.colors);
+        self.editor = Some((idx, Editor::new(crop, tolerance).with_palette(palette)));
         true
     }
 
@@ -1354,11 +1380,11 @@ impl OverlayState {
                 }
             }
             SessionCommand::Edit(command) => {
-                if let Some((idx, editor)) = &mut self.editor
+                // The toolbar may be on another output than the shapes.
+                if let Some((_, editor)) = &mut self.editor
                     && editor.apply(command)
                 {
-                    let idx = *idx;
-                    self.redraw(idx, qh);
+                    self.redraw_all(qh);
                 }
             }
             SessionCommand::SetMode(mode) => {
@@ -1456,7 +1482,7 @@ impl OutputOverlay {
         ly: f64,
         preferences: GraphicalPreferences,
         appearance: &Appearance,
-        editing: bool,
+        editing: Option<editor::Tools>,
     ) -> bool {
         let layout = self.toolbar_layout(preferences, appearance, editing);
         let hovered = render::button_at(&layout, lx, ly);
@@ -1474,11 +1500,11 @@ impl OutputOverlay {
         &self,
         preferences: GraphicalPreferences,
         appearance: &Appearance,
-        editing: bool,
+        editing: Option<editor::Tools>,
     ) -> Vec<render::ToolButton> {
         let (lw, lh) = (self.surface_w as usize, self.surface_h as usize);
-        if editing {
-            render::editor_toolbar_layout(lw, lh, appearance)
+        if let Some(tools) = editing {
+            render::editor_toolbar_layout(lw, lh, appearance, tools)
         } else {
             render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance)
         }
@@ -2348,7 +2374,7 @@ pub(crate) fn output_guides(
 }
 
 /// How far from a shape's stroke a press still grabs it, in logical pixels.
-const GRAB_TOLERANCE: f64 = 6.0;
+const GRAB_TOLERANCE: f64 = 8.0;
 
 /// The editor's grab tolerance in grid pixels, for a `grid_w`-wide grid on a
 /// `surface_w`-wide surface: as easy to grab at any scale.
@@ -2906,7 +2932,7 @@ impl KeyboardHandler for OverlayState {
     fn update_modifiers(
         &mut self,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _serial: u32,
         modifiers: Modifiers,
@@ -2918,6 +2944,15 @@ impl KeyboardHandler for OverlayState {
             alt: modifiers.alt,
             ctrl: modifiers.ctrl,
         };
+        // Shift squares or snaps the shape being drawn.
+        if let Some((idx, editor)) = &mut self.editor {
+            let revision = editor.revision();
+            editor.set_constrain(modifiers.shift);
+            if editor.revision() != revision {
+                let idx = *idx;
+                self.redraw(idx, qh);
+            }
+        }
     }
 }
 
@@ -2999,7 +3034,7 @@ impl PointerHandler for OverlayState {
                             let mut layout = self.overlays[idx].toolbar_layout(
                                 self.preferences,
                                 &self.appearance,
-                                self.editor.is_some(),
+                                self.editor.as_ref().map(|(_, e)| e.tools()),
                             );
                             if let Some(button_idx) = render::button_at(&layout, lx, ly) {
                                 let command = layout.swap_remove(button_idx).command;
@@ -3201,10 +3236,29 @@ impl PointerHandler for OverlayState {
                     }
                     pending_redraw[idx] = true;
                 }
+                PointerEventKind::Axis { vertical, .. } if self.editor.is_some() => {
+                    // The wheel sets the editor's stroke width.
+                    let steps = wheel_steps(&mut self.wheel, vertical);
+                    let command = if steps > 0 {
+                        editor::EditCommand::Wider
+                    } else {
+                        editor::EditCommand::Narrower
+                    };
+                    let mut changed = false;
+                    if let Some((_, editor)) = &mut self.editor {
+                        for _ in 0..steps.unsigned_abs() {
+                            changed |= editor.apply(command);
+                        }
+                    }
+                    if changed {
+                        // The width chip is on the toolbar's output.
+                        pending_redraw.fill(true);
+                    }
+                }
                 PointerEventKind::Motion { .. } if self.hud_active => {
                     let preferences = self.preferences;
                     let mut changed = false;
-                    let editing = self.editor.is_some();
+                    let editing = self.editor.as_ref().map(|(_, e)| e.tools());
                     if self.overlays[idx].update_hover(
                         lx,
                         ly,
@@ -3375,6 +3429,28 @@ impl ProvidesRegistryState for OverlayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wheel_steps_the_stroke_width_a_notch_at_a_time() {
+        let mut acc = 0.0;
+        let notch = |value120, discrete, absolute| AxisScroll {
+            value120,
+            discrete,
+            absolute,
+            ..AxisScroll::default()
+        };
+        // Up is wider, down narrower: a notch is 120 high-resolution units.
+        assert_eq!(wheel_steps(&mut acc, notch(-120, -1, -15.0)), 1);
+        assert_eq!(wheel_steps(&mut acc, notch(240, 2, 30.0)), -2);
+        // Half notches add up to one.
+        assert_eq!(wheel_steps(&mut acc, notch(60, 0, 7.5)), 0);
+        assert_eq!(wheel_steps(&mut acc, notch(60, 0, 7.5)), -1);
+        // Older compositors send steps only, touchpads pixels only.
+        assert_eq!(wheel_steps(&mut acc, notch(0, -1, -15.0)), 1);
+        assert_eq!(wheel_steps(&mut acc, notch(0, 0, -25.0)), 2);
+        assert_eq!(wheel_steps(&mut acc, notch(0, 0, -4.0)), 0);
+        assert_eq!(wheel_steps(&mut acc, notch(0, 0, 0.0)), 0);
+    }
 
     fn quick(quick: crate::session::QuickMode) -> GraphicalPreferences {
         GraphicalPreferences {
@@ -4186,11 +4262,11 @@ mod tests {
     }
 
     #[test]
-    fn the_grab_tolerance_is_six_logical_pixels_on_the_grid() {
-        assert_eq!(editor_tolerance(1920, 1920), 6);
-        assert_eq!(editor_tolerance(3840, 1920), 12);
-        assert_eq!(editor_tolerance(2880, 1920), 9);
-        assert_eq!(editor_tolerance(0, 0), 6);
+    fn the_grab_tolerance_is_eight_logical_pixels_on_the_grid() {
+        assert_eq!(editor_tolerance(1920, 1920), 8);
+        assert_eq!(editor_tolerance(3840, 1920), 16);
+        assert_eq!(editor_tolerance(2880, 1920), 12);
+        assert_eq!(editor_tolerance(0, 0), 8);
     }
 
     #[test]

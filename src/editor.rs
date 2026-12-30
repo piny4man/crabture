@@ -7,16 +7,42 @@
 //! captured crop, through [`export_annotated`], so what is copied or saved is
 //! what the overlay showed.
 
+use crate::appearance::ColorSet;
 use crate::render;
 use crate::scene::{Annotations, Rect};
 use crate::selection::KeyModifiers;
 use crate::session::SessionCommand;
 use smithay_client_toolkit::seat::keyboard::Keysym;
-use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use std::cell::RefCell;
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
-/// The rectangle tool's stroke: opaque red (straight ARGB), 4 crop pixels.
+/// The stroke a new editor starts with: opaque red (straight ARGB), 4 crop
+/// pixels.
 pub const DEFAULT_COLOR: u32 = 0xffff_3b30;
 pub const DEFAULT_WIDTH: u32 = 4;
+
+/// The stroke widths the mouse wheel and `[` / `]` move between.
+pub const MIN_WIDTH: u32 = 1;
+pub const MAX_WIDTH: u32 = 32;
+
+/// The widths `w` cycles through.
+pub const WIDTHS: [u32; 6] = [2, 4, 6, 8, 12, 16];
+
+/// The colours after the theme's accent: red, yellow, green, blue, white
+/// and black.  Also the palette when there is no appearance.
+const FIXED_COLORS: [u32; 6] = [
+    DEFAULT_COLOR,
+    0xffff_cc00,
+    0xff34_c759,
+    0xff0a_84ff,
+    0xffff_ffff,
+    0xff00_0000,
+];
+
+/// The marker's opacity: a highlighter over text, not a bar across it.
+const MARKER_ALPHA: u32 = 0x66;
 
 /// Past this many damage entries the oldest half is dropped: a buffer that
 /// last showed a revision before them is repainted whole.
@@ -25,16 +51,128 @@ const MAX_LOG: usize = 512;
 /// How many buffer pixels wide the selected shape's frame is.
 const FRAME_PX: usize = 2;
 
-/// The geometry of a shape, in crop pixels.
+/// The longest side of one damage box along a stroke, in crop pixels: a
+/// long diagonal stroke repaints a chain of small boxes, not its whole box.
+const CHUNK: i32 = 24;
+
+/// The most damage boxes one shape's stroke is split into: the overlay
+/// repaints the whole screen past a few dozen boxes a frame, and a moved or
+/// resized shape damages both where it was and where it is.
+const MAX_DAMAGE_PIECES: usize = 32;
+
+/// What a press in the editor draws.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Tool {
+    Arrow,
+    Line,
+    #[default]
+    Rect,
+    Ellipse,
+    Pen,
+    /// A wide translucent freehand stroke.
+    Marker,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 6] = [
+        Tool::Arrow,
+        Tool::Line,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Pen,
+        Tool::Marker,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Arrow => "Arrow",
+            Tool::Line => "Line",
+            Tool::Rect => "Rect",
+            Tool::Ellipse => "Ellipse",
+            Tool::Pen => "Pen",
+            Tool::Marker => "Marker",
+        }
+    }
+}
+
+/// What the next shape is drawn with.  Changing it leaves the drawn shapes
+/// alone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Tools {
+    pub tool: Tool,
+    /// Rectangles and ellipses are filled rather than outlined.
+    pub fill: bool,
+    /// Straight-alpha ARGB.
+    pub color: u32,
+    /// The stroke width, in crop pixels.
+    pub width: u32,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            tool: Tool::default(),
+            fill: false,
+            color: DEFAULT_COLOR,
+            width: DEFAULT_WIDTH,
+        }
+    }
+}
+
+/// The colours `c` cycles through: the theme's accent, then fixed red,
+/// yellow, green, blue, white and black, each once.
+pub fn palette(colors: &ColorSet) -> Vec<u32> {
+    let (r, g, b, _) = colors.accent;
+    let mut palette = vec![u32::from_be_bytes([255, r, g, b])];
+    for color in FIXED_COLORS {
+        if !palette.contains(&color) {
+            palette.push(color);
+        }
+    }
+    palette
+}
+
+/// The geometry of a shape, in crop pixels.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ShapeKind {
-    /// A rectangle outline with corners `(x0, y0)` and `(x1, y1)`, `x0 <= x1`
-    /// and `y0 <= y1`.  The stroke is centred on its edges.
-    Rect { x0: i32, y0: i32, x1: i32, y1: i32 },
+    /// A rectangle with corners `(x0, y0)` and `(x1, y1)`, `x0 <= x1` and
+    /// `y0 <= y1`.  An outline's stroke is centred on its edges.
+    Rect {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        fill: bool,
+    },
+    /// The ellipse inscribed in a rectangle, ordered as for `Rect`.
+    Ellipse {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        fill: bool,
+    },
+    Line {
+        a: (i32, i32),
+        b: (i32, i32),
+    },
+    /// A line from `a` with a head at `b`.
+    Arrow {
+        a: (i32, i32),
+        b: (i32, i32),
+    },
+    /// A freehand stroke through `points`.
+    Pen {
+        points: Vec<(i32, i32)>,
+    },
+    /// A freehand stroke, drawn as the marker does.
+    Marker {
+        points: Vec<(i32, i32)>,
+    },
 }
 
 /// One annotation: its geometry, straight-alpha ARGB color and stroke width.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Shape {
     pub kind: ShapeKind,
     pub color: u32,
@@ -51,78 +189,508 @@ fn rect_of(x: (i32, i32), y: (i32, i32)) -> Rect {
     Rect::new(x0, y0, x1, y1)
 }
 
+/// The box between two corners, in any order.
+fn ordered(a: (i32, i32), b: (i32, i32)) -> (i32, i32, i32, i32) {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
+/// The smallest box holding `points`, as `(x0, y0, x1, y1)`.
+fn extent_of(points: &[(i32, i32)]) -> (i32, i32, i32, i32) {
+    points.iter().fold(
+        (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+        |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+    )
+}
+
+/// Boxes, each `m` past what it holds, that cover a stroke through
+/// `points` whose paint stays within `m` of its line: a chain of boxes no
+/// side of which is much over [`CHUNK`], or over what keeps the chain to
+/// [`MAX_DAMAGE_PIECES`] boxes on a long stroke.
+fn polyline_damage(points: &[(i32, i32)], m: i32) -> Vec<Rect> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    // A box closes once a step would take it past `chunk`, so it holds
+    // at least half a chunk of the stroke: twice the length over the
+    // pieces keeps their count within the limit.
+    let length: u64 = points
+        .windows(2)
+        .map(|s| {
+            u64::from(
+                (s[1].0 - s[0].0)
+                    .unsigned_abs()
+                    .max((s[1].1 - s[0].1).unsigned_abs()),
+            )
+        })
+        .sum();
+    let chunk = (CHUNK as u64).max((2 * length).div_ceil(MAX_DAMAGE_PIECES as u64 - 1)) as i32;
+    let grown =
+        |(x0, y0, x1, y1): (i32, i32, i32, i32)| rect_of((x0 - m, x1 + m), (y0 - m, y1 + m));
+    let mut rects = Vec::new();
+    let mut ext = (first.0, first.1, first.0, first.1);
+    let mut last = first;
+    for &p in &points[1..] {
+        // Pieces no longer than CHUNK, so each fits in a box.
+        let steps = ((p.0 - last.0).abs().max((p.1 - last.1).abs()) + chunk - 1) / chunk;
+        let from = last;
+        for i in 1..=steps.max(1) {
+            let q = (
+                from.0 + (p.0 - from.0) * i / steps.max(1),
+                from.1 + (p.1 - from.1) * i / steps.max(1),
+            );
+            let wider = (
+                ext.0.min(q.0),
+                ext.1.min(q.1),
+                ext.2.max(q.0),
+                ext.3.max(q.1),
+            );
+            if wider.2 - wider.0 > chunk || wider.3 - wider.1 > chunk {
+                rects.push(grown(ext));
+                ext = ordered(last, q);
+            } else {
+                ext = wider;
+            }
+            last = q;
+        }
+    }
+    rects.push(grown(ext));
+    rects
+}
+
+/// The distance from `p` to the segment `a`–`b`.
+fn segment_distance(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f32 {
+    let (px, py) = (p.0 as f32, p.1 as f32);
+    let (ax, ay) = (a.0 as f32, a.1 as f32);
+    let (dx, dy) = (b.0 as f32 - ax, b.1 as f32 - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0.0 {
+        0.0
+    } else {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    };
+    ((px - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+}
+
+/// How far an arrow of stroke `width` reaches back from its tip.
+fn head_length(width: u32) -> f32 {
+    (4 * width).max(12) as f32
+}
+
+/// An arrow's head: its tip, and the two corners of its base.  `None` when
+/// `a` and `b` are the same point.
+fn arrow_head(a: (i32, i32), b: (i32, i32), width: u32) -> Option<[(f32, f32); 3]> {
+    let (dx, dy) = ((b.0 - a.0) as f32, (b.1 - a.1) as f32);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len == 0.0 {
+        return None;
+    }
+    let head = head_length(width).min(len);
+    let (ux, uy) = (dx / len, dy / len);
+    let (bx, by) = (b.0 as f32 - ux * head, b.1 as f32 - uy * head);
+    let half = head / 2.0;
+    Some([
+        (b.0 as f32, b.1 as f32),
+        (bx - uy * half, by + ux * half),
+        (bx + uy * half, by - ux * half),
+    ])
+}
+
+/// The crop pixels an arrow's head can paint, antialiasing included.
+fn head_bounds(a: (i32, i32), b: (i32, i32), width: u32) -> Option<Rect> {
+    let head = arrow_head(a, b, width)?;
+    let (x0, y0, x1, y1) = head.iter().fold(
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+        |(x0, y0, x1, y1), &(x, y)| (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+    );
+    Some(rect_of(
+        (x0.floor() as i32 - 2, x1.ceil() as i32 + 2),
+        (y0.floor() as i32 - 2, y1.ceil() as i32 + 2),
+    ))
+}
+
+/// Points on the ellipse inscribed in a box, quadrant ends included, close
+/// enough that each arc between two lies in their box and no piece is over
+/// half a [`CHUNK`].
+fn ellipse_points((x0, y0, x1, y1): (i32, i32, i32, i32)) -> Vec<(i32, i32)> {
+    let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+    let (rx, ry) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+    let quarter = rx.max(ry) * std::f32::consts::FRAC_PI_2;
+    let per = ((quarter / (CHUNK as f32 / 2.0)).ceil() as usize).max(1);
+    (0..=4 * per)
+        .map(|i| {
+            let t = i as f32 * std::f32::consts::FRAC_PI_2 / per as f32;
+            (
+                (cx + rx * t.cos()).round() as i32,
+                (cy + ry * t.sin()).round() as i32,
+            )
+        })
+        .collect()
+}
+
 impl Shape {
-    /// A rectangle between two corners, in any order.
+    /// A rectangle outline between two corners, in any order.
     pub fn rect(a: (i32, i32), b: (i32, i32), color: u32, width: u32) -> Shape {
+        let (x0, y0, x1, y1) = ordered(a, b);
         Shape {
             kind: ShapeKind::Rect {
-                x0: a.0.min(b.0),
-                y0: a.1.min(b.1),
-                x1: a.0.max(b.0),
-                y1: a.1.max(b.1),
+                x0,
+                y0,
+                x1,
+                y1,
+                fill: false,
             },
             color,
             width,
         }
     }
 
+    /// The outline of the ellipse inscribed between two corners.
+    pub fn ellipse(a: (i32, i32), b: (i32, i32), color: u32, width: u32) -> Shape {
+        let (x0, y0, x1, y1) = ordered(a, b);
+        Shape {
+            kind: ShapeKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill: false,
+            },
+            color,
+            width,
+        }
+    }
+
+    pub fn line(a: (i32, i32), b: (i32, i32), color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Line { a, b },
+            color,
+            width,
+        }
+    }
+
+    pub fn arrow(a: (i32, i32), b: (i32, i32), color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Arrow { a, b },
+            color,
+            width,
+        }
+    }
+
+    pub fn pen(points: Vec<(i32, i32)>, color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Pen { points },
+            color,
+            width,
+        }
+    }
+
+    /// A marker stroke picked with `color` and `width`: drawn translucent,
+    /// three times as wide and at least 12 pixels.
+    pub fn marker(points: Vec<(i32, i32)>, color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Marker { points },
+            color: (color & 0x00ff_ffff) | MARKER_ALPHA << 24,
+            width: (width * 3).max(12),
+        }
+    }
+
+    /// The same rectangle or ellipse, filled or outlined; any other shape
+    /// as it is.
+    pub fn filled(mut self, on: bool) -> Shape {
+        if let ShapeKind::Rect { fill, .. } | ShapeKind::Ellipse { fill, .. } = &mut self.kind {
+            *fill = on;
+        }
+        self
+    }
+
+    fn is_filled(&self) -> bool {
+        matches!(
+            self.kind,
+            ShapeKind::Rect { fill: true, .. } | ShapeKind::Ellipse { fill: true, .. }
+        )
+    }
+
+    /// The box its geometry spans, stroke not included.
+    fn extent(&self) -> (i32, i32, i32, i32) {
+        match &self.kind {
+            ShapeKind::Rect { x0, y0, x1, y1, .. } | ShapeKind::Ellipse { x0, y0, x1, y1, .. } => {
+                (*x0, *y0, *x1, *y1)
+            }
+            ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => ordered(*a, *b),
+            ShapeKind::Pen { points } | ShapeKind::Marker { points } => extent_of(points),
+        }
+    }
+
     /// How far past its geometry the shape can paint: half its stroke, and
-    /// a pixel of antialiasing.
+    /// a pixel of antialiasing; one more where curves are approximated.
     fn margin(&self) -> i32 {
-        (self.width as i32 + 1) / 2 + 1
+        let m = (self.width as i32 + 1) / 2 + 1;
+        match self.kind {
+            ShapeKind::Ellipse { .. } => m + 1,
+            _ => m,
+        }
     }
 
     /// Every crop pixel the shape can touch, its stroke and antialiasing
     /// included.  Negative coordinates are cut at 0.
     pub fn bounds(&self) -> Rect {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
+        let (x0, y0, x1, y1) = self.extent();
         let m = self.margin();
-        rect_of((x0 - m, x1 + m), (y0 - m, y1 + m))
+        let bounds = rect_of((x0 - m, x1 + m), (y0 - m, y1 + m));
+        match self.kind {
+            ShapeKind::Arrow { a, b } => match head_bounds(a, b, self.width) {
+                Some(head) => Rect::new(
+                    bounds.x0.min(head.x0),
+                    bounds.y0.min(head.y0),
+                    bounds.x1.max(head.x1),
+                    bounds.y1.max(head.y1),
+                ),
+                None => bounds,
+            },
+            _ => bounds,
+        }
     }
 
-    /// The pixels to repaint where the shape appears or goes away: for a
-    /// rectangle outline, four bands along its edges rather than its whole
-    /// box, so moving a large one repaints thin strips.
+    /// The pixels to repaint where the shape appears or goes away: for
+    /// outlines and strokes, strips along them rather than their whole box,
+    /// so moving a large one repaints thin strips.
     pub fn damage(&self) -> Vec<Rect> {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
         let m = self.margin();
-        let (left, right) = (x0 - m, x1 + m);
-        let (top, bottom) = (y0 - m, y1 + m);
-        vec![
-            rect_of((left, right), (top, y0 + m)),
-            rect_of((left, right), (y1 - m, bottom)),
-            rect_of((left, x0 + m), (top, bottom)),
-            rect_of((x1 - m, right), (top, bottom)),
-        ]
+        match &self.kind {
+            _ if self.is_filled() => vec![self.bounds()],
+            ShapeKind::Rect { x0, y0, x1, y1, .. } => {
+                let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
+                let (left, right) = (x0 - m, x1 + m);
+                let (top, bottom) = (y0 - m, y1 + m);
+                vec![
+                    rect_of((left, right), (top, y0 + m)),
+                    rect_of((left, right), (y1 - m, bottom)),
+                    rect_of((left, x0 + m), (top, bottom)),
+                    rect_of((x1 - m, right), (top, bottom)),
+                ]
+            }
+            ShapeKind::Ellipse { .. } => {
+                let (x0, y0, x1, y1) = self.extent();
+                if x1 - x0 <= 2 * CHUNK && y1 - y0 <= 2 * CHUNK {
+                    return vec![self.bounds()];
+                }
+                // A pixel more for the sampled points' rounding.
+                polyline_damage(&ellipse_points(self.extent()), m + 1)
+            }
+            ShapeKind::Line { a, b } => polyline_damage(&[*a, *b], m),
+            ShapeKind::Arrow { a, b } => {
+                let mut rects = polyline_damage(&[*a, *b], m);
+                rects.extend(head_bounds(*a, *b, self.width));
+                rects
+            }
+            ShapeKind::Pen { points } | ShapeKind::Marker { points } => polyline_damage(points, m),
+        }
     }
 
-    /// Whether `point` is on the shape's stroke, within `tolerance` pixels.
+    /// Whether `point` is on what the shape draws, within `tolerance`
+    /// pixels: its stroke, or its inside when it is filled.
     pub fn hit(&self, (x, y): (i32, i32), tolerance: i32) -> bool {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
         let t = tolerance + self.width as i32 / 2;
-        let within = |v: i32, lo: i32, hi: i32| v >= lo - t && v <= hi + t;
-        let near = |v: i32, edge: i32| (v - edge).abs() <= t;
-        (within(y, y0, y1) && (near(x, x0) || near(x, x1)))
-            || (within(x, x0, x1) && (near(y, y0) || near(y, y1)))
+        let near_segments = |points: &[(i32, i32)]| match points {
+            [only] => segment_distance((x, y), *only, *only) <= t as f32,
+            _ => points
+                .windows(2)
+                .any(|s| segment_distance((x, y), s[0], s[1]) <= t as f32),
+        };
+        match &self.kind {
+            ShapeKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => {
+                let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
+                let within = |v: i32, lo: i32, hi: i32| v >= lo - t && v <= hi + t;
+                if *fill {
+                    return within(x, x0, x1) && within(y, y0, y1);
+                }
+                let near = |v: i32, edge: i32| (v - edge).abs() <= t;
+                (within(y, y0, y1) && (near(x, x0) || near(x, x1)))
+                    || (within(x, x0, x1) && (near(y, y0) || near(y, y1)))
+            }
+            ShapeKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => {
+                let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+                let (rx, ry) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+                if rx < 1.0 || ry < 1.0 {
+                    return near_segments(&[(*x0, *y0), (*x1, *y1)]);
+                }
+                let d = (((x as f32 - cx) / rx).powi(2) + ((y as f32 - cy) / ry).powi(2)).sqrt();
+                let off = (d - 1.0) * rx.min(ry);
+                if *fill {
+                    off <= t as f32
+                } else {
+                    off.abs() <= t as f32
+                }
+            }
+            ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => near_segments(&[*a, *b]),
+            ShapeKind::Pen { points } | ShapeKind::Marker { points } => near_segments(points),
+        }
+    }
+
+    /// Where its handles sit when it is selected: the corners and the
+    /// middles of the sides of a box or ellipse, the ends of a line or
+    /// arrow.  A freehand stroke has none.
+    pub fn handles(&self) -> Vec<(Handle, (i32, i32))> {
+        match &self.kind {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } => {
+                let (x0, y0, x1, y1) = self.extent();
+                let at = |side: Option<bool>, lo: i32, hi: i32| match side {
+                    Some(false) => lo,
+                    Some(true) => hi,
+                    None => (lo + hi) / 2,
+                };
+                let sides = [Some(false), None, Some(true)];
+                sides
+                    .into_iter()
+                    .flat_map(|hy| sides.into_iter().map(move |hx| (hx, hy)))
+                    .filter(|&(hx, hy)| hx.is_some() || hy.is_some())
+                    .map(|(hx, hy)| (Handle::Side(hx, hy), (at(hx, x0, x1), at(hy, y0, y1))))
+                    .collect()
+            }
+            ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => {
+                vec![(Handle::End(false), *a), (Handle::End(true), *b)]
+            }
+            ShapeKind::Pen { .. } | ShapeKind::Marker { .. } => Vec::new(),
+        }
+    }
+
+    /// The shape with `handle` dragged to `point`.  With `constrain` a
+    /// corner keeps the box square and an end snaps to 45°, both from the
+    /// corner or end that stays put.
+    fn resized(
+        &self,
+        handle: Handle,
+        point: (i32, i32),
+        constrain: bool,
+        crop: (u32, u32),
+    ) -> Shape {
+        let (color, width) = (self.color, self.width);
+        match (&self.kind, handle) {
+            (
+                ShapeKind::Rect { fill, .. } | ShapeKind::Ellipse { fill, .. },
+                Handle::Side(hx, hy),
+            ) => {
+                let (x0, y0, x1, y1) = self.extent();
+                let anchor = (
+                    if hx == Some(false) { x1 } else { x0 },
+                    if hy == Some(false) { y1 } else { y0 },
+                );
+                let point = match (hx, hy) {
+                    (Some(_), Some(_)) if constrain => square(anchor, point, crop),
+                    _ => point,
+                };
+                let far = (
+                    if hx.is_some() { point.0 } else { x1 },
+                    if hy.is_some() { point.1 } else { y1 },
+                );
+                let make = match self.kind {
+                    ShapeKind::Rect { .. } => Shape::rect,
+                    _ => Shape::ellipse,
+                };
+                make(anchor, far, color, width).filled(*fill)
+            }
+            (ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b }, Handle::End(end)) => {
+                let anchor = if end { *a } else { *b };
+                let point = if constrain {
+                    snap45(anchor, point, crop)
+                } else {
+                    point
+                };
+                let (a, b) = if end {
+                    (anchor, point)
+                } else {
+                    (point, anchor)
+                };
+                match self.kind {
+                    ShapeKind::Line { .. } => Shape::line(a, b, color, width),
+                    _ => Shape::arrow(a, b, color, width),
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether a press at `point` grabs the shape once it is selected:
+    /// anywhere in its frame for a box, an ellipse or a freehand stroke,
+    /// on its stroke for a line or an arrow.
+    fn grabs(&self, point: (i32, i32), tolerance: i32) -> bool {
+        match self.kind {
+            ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => self.hit(point, tolerance),
+            _ => {
+                let (x0, y0, x1, y1) = self.extent();
+                let t = tolerance + self.width as i32 / 2;
+                (x0 - t..=x1 + t).contains(&point.0) && (y0 - t..=y1 + t).contains(&point.1)
+            }
+        }
     }
 
     /// The shape moved by `(dx, dy)`.
     pub fn translated(&self, dx: i32, dy: i32) -> Shape {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
-        Shape {
-            kind: ShapeKind::Rect {
+        let at = |(x, y): (i32, i32)| (x + dx, y + dy);
+        let kind = match &self.kind {
+            ShapeKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => ShapeKind::Rect {
                 x0: x0 + dx,
                 y0: y0 + dy,
                 x1: x1 + dx,
                 y1: y1 + dy,
+                fill: *fill,
             },
-            ..*self
+            ShapeKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => ShapeKind::Ellipse {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                fill: *fill,
+            },
+            ShapeKind::Line { a, b } => ShapeKind::Line {
+                a: at(*a),
+                b: at(*b),
+            },
+            ShapeKind::Arrow { a, b } => ShapeKind::Arrow {
+                a: at(*a),
+                b: at(*b),
+            },
+            ShapeKind::Pen { points } => ShapeKind::Pen {
+                points: points.iter().copied().map(at).collect(),
+            },
+            ShapeKind::Marker { points } => ShapeKind::Marker {
+                points: points.iter().copied().map(at).collect(),
+            },
+        };
+        Shape {
+            kind,
+            color: self.color,
+            width: self.width,
         }
     }
 
     /// How far the shape can move and stay inside a `crop` of this size.
     fn clamp_delta(&self, delta: (i32, i32), crop: (u32, u32)) -> (i32, i32) {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
+        let (x0, y0, x1, y1) = self.extent();
         let axis = |d: i32, lo: i32, hi: i32, max: u32| {
             let max = max as i32;
             if hi - lo > max {
@@ -134,21 +702,131 @@ impl Shape {
         (axis(delta.0, x0, x1, crop.0), axis(delta.1, y0, y1, crop.1))
     }
 
+    /// Too small to see, or to grab again: dropped when its drag ends.
     fn is_degenerate(&self) -> bool {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
-        x1 - x0 < 2 || y1 - y0 < 2
+        let (x0, y0, x1, y1) = self.extent();
+        match &self.kind {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } => x1 - x0 < 2 || y1 - y0 < 2,
+            ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => x1 - x0 < 3 && y1 - y0 < 3,
+            ShapeKind::Pen { points } | ShapeKind::Marker { points } => {
+                points.len() < 2 || (x1 - x0 < 2 && y1 - y0 < 2)
+            }
+        }
     }
 
-    fn path(&self) -> Option<tiny_skia::Path> {
-        let ShapeKind::Rect { x0, y0, x1, y1 } = self.kind;
-        let (x0, y0, x1, y1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
-        let mut pb = PathBuilder::new();
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y0);
-        pb.line_to(x1, y1);
-        pb.line_to(x0, y1);
-        pb.close();
-        pb.finish()
+    fn paint(&self) -> Paint<'static> {
+        let [a, r, g, b] = self.color.to_be_bytes();
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(r, g, b, a));
+        paint.anti_alias = true;
+        paint
+    }
+
+    fn stroke(&self, cap: LineCap, join: LineJoin) -> Stroke {
+        Stroke {
+            width: self.width as f32,
+            line_cap: cap,
+            line_join: join,
+            ..Default::default()
+        }
+    }
+
+    /// Draw the shape onto `pixmap` through `transform`.
+    fn draw_onto(&self, pixmap: &mut Pixmap, transform: Transform) {
+        let paint = self.paint();
+        let polyline = |points: &[(i32, i32)]| {
+            let (&first, rest) = points.split_first()?;
+            let mut pb = PathBuilder::new();
+            pb.move_to(first.0 as f32, first.1 as f32);
+            if rest.is_empty() {
+                pb.line_to(first.0 as f32, first.1 as f32);
+            }
+            for &(x, y) in rest {
+                pb.line_to(x as f32, y as f32);
+            }
+            pb.finish()
+        };
+        match &self.kind {
+            ShapeKind::Rect {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => {
+                let (x0, y0, x1, y1) = (*x0 as f32, *y0 as f32, *x1 as f32, *y1 as f32);
+                let mut pb = PathBuilder::new();
+                pb.move_to(x0, y0);
+                pb.line_to(x1, y0);
+                pb.line_to(x1, y1);
+                pb.line_to(x0, y1);
+                pb.close();
+                let Some(path) = pb.finish() else { return };
+                if *fill {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                } else {
+                    let stroke = self.stroke(LineCap::Butt, LineJoin::Miter);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+                }
+            }
+            ShapeKind::Ellipse {
+                x0,
+                y0,
+                x1,
+                y1,
+                fill,
+            } => {
+                let Some(oval) =
+                    tiny_skia::Rect::from_ltrb(*x0 as f32, *y0 as f32, *x1 as f32, *y1 as f32)
+                else {
+                    return;
+                };
+                let Some(path) = PathBuilder::from_oval(oval) else {
+                    return;
+                };
+                if *fill {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                } else {
+                    let stroke = self.stroke(LineCap::Butt, LineJoin::Round);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+                }
+            }
+            ShapeKind::Line { a, b } => {
+                if let Some(path) = polyline(&[*a, *b]) {
+                    let stroke = self.stroke(LineCap::Round, LineJoin::Round);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+                }
+            }
+            ShapeKind::Arrow { a, b } => {
+                let Some([tip, left, right]) = arrow_head(*a, *b, self.width) else {
+                    return;
+                };
+                // The shaft ends halfway into the head, under it.
+                let base = ((left.0 + right.0) / 2.0, (left.1 + right.1) / 2.0);
+                let end = ((base.0 + tip.0) / 2.0, (base.1 + tip.1) / 2.0);
+                let mut pb = PathBuilder::new();
+                pb.move_to(a.0 as f32, a.1 as f32);
+                pb.line_to(end.0, end.1);
+                if let Some(path) = pb.finish() {
+                    let stroke = self.stroke(LineCap::Round, LineJoin::Round);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+                }
+                let mut pb = PathBuilder::new();
+                pb.move_to(tip.0, tip.1);
+                pb.line_to(left.0, left.1);
+                pb.line_to(right.0, right.1);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+                }
+            }
+            ShapeKind::Pen { points } | ShapeKind::Marker { points } => {
+                if let Some(path) = polyline(points) {
+                    let stroke = self.stroke(LineCap::Round, LineJoin::Round);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+                }
+            }
+        }
     }
 }
 
@@ -156,26 +834,64 @@ impl Shape {
 /// onto it.  The on-screen and the exported image are both drawn by this.
 pub fn rasterize(shapes: &[Shape], pixmap: &mut Pixmap, transform: Transform) {
     for shape in shapes {
-        let Some(path) = shape.path() else {
-            continue;
-        };
-        let [a, r, g, b] = shape.color.to_be_bytes();
-        let mut paint = Paint::default();
-        paint.set_color(Color::from_rgba8(r, g, b, a));
-        paint.anti_alias = true;
-        let stroke = Stroke {
-            width: shape.width as f32,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&path, &paint, &stroke, transform, None);
+        shape.draw_onto(pixmap, transform);
     }
+}
+
+/// A Shift constraint: where the far end goes, from the start, the
+/// pointer and the crop it stays in.
+type Constraint = fn((i32, i32), (i32, i32), (u32, u32)) -> (i32, i32);
+
+/// Shift on a rectangle or ellipse: the square corner from `start` toward
+/// `point`, its side the longer of the two, cut to fit the `crop`.
+pub fn square(start: (i32, i32), point: (i32, i32), crop: (u32, u32)) -> (i32, i32) {
+    let (dx, dy) = (point.0 - start.0, point.1 - start.1);
+    let room = |d: i32, at: i32, max: u32| if d < 0 { at } else { max as i32 - at };
+    let side = dx
+        .abs()
+        .max(dy.abs())
+        .min(room(dx, start.0, crop.0))
+        .min(room(dy, start.1, crop.1))
+        .max(0);
+    let sign = |d: i32| if d < 0 { -1 } else { 1 };
+    (start.0 + sign(dx) * side, start.1 + sign(dy) * side)
+}
+
+/// Shift on a line or arrow: `point` moved onto the nearest of the
+/// horizontal, vertical and 45° lines through `start`, kept in the `crop`.
+pub fn snap45(start: (i32, i32), point: (i32, i32), crop: (u32, u32)) -> (i32, i32) {
+    let (dx, dy) = (point.0 - start.0, point.1 - start.1);
+    let (adx, ady) = (dx.abs() as i64, dy.abs() as i64);
+    // tan(22.5°) ≈ 0.4142: past it a line is nearer the diagonal.
+    if ady * 10_000 <= adx * 4_142 {
+        return (point.0, start.1);
+    }
+    if adx * 10_000 <= ady * 4_142 {
+        return (start.0, point.1);
+    }
+    let room = |d: i32, at: i32, max: u32| if d < 0 { at } else { max as i32 - at };
+    let d = ((adx + ady) / 2) as i32;
+    let d = d
+        .min(room(dx, start.0, crop.0))
+        .min(room(dy, start.1, crop.1))
+        .max(0);
+    (start.0 + dx.signum() * d, start.1 + dy.signum() * d)
 }
 
 /// The commands the editor's toolbar row and keys give.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EditCommand {
-    /// Pick the rectangle tool (the only one so far).
-    Rect,
+    /// Pick what the next press draws.
+    Tool(Tool),
+    /// Fill rectangles and ellipses, or go back to outlines.
+    ToggleFill,
+    NextColor,
+    PrevColor,
+    /// A pixel wider stroke, or narrower, within [`MIN_WIDTH`]..[`MAX_WIDTH`].
+    Wider,
+    Narrower,
+    /// The next of [`WIDTHS`] past the current width, round to the first.
+    CycleWidth,
     Undo,
     Redo,
     /// Remove the selected shape.
@@ -185,16 +901,32 @@ pub enum EditCommand {
 }
 
 /// The editor command a key gives: Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z
-/// redo, Delete and BackSpace remove the selected shape, `r` picks the
-/// rectangle tool and Escape leaves.
+/// redo, Delete and BackSpace remove the selected shape and Escape leaves.
+/// Without Ctrl, `a` `l` `r` `e` `p` `m` pick the arrow, line, rectangle,
+/// ellipse, pen and marker, `f` toggles fill, `c` and Shift+C step the
+/// colour, `[` and `]` the width, and `w` cycles widths.
 pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> {
+    let tool = |tool| Some(EditCommand::Tool(tool));
     match keysym {
         Keysym::z | Keysym::Z if modifiers.ctrl && modifiers.shift => Some(EditCommand::Redo),
         Keysym::z | Keysym::Z if modifiers.ctrl => Some(EditCommand::Undo),
         Keysym::y | Keysym::Y if modifiers.ctrl => Some(EditCommand::Redo),
         Keysym::Delete | Keysym::BackSpace => Some(EditCommand::Delete),
         Keysym::Escape => Some(EditCommand::Back),
-        Keysym::r | Keysym::R if !modifiers.ctrl => Some(EditCommand::Rect),
+        _ if modifiers.ctrl => None,
+        Keysym::a | Keysym::A => tool(Tool::Arrow),
+        Keysym::l | Keysym::L => tool(Tool::Line),
+        Keysym::r | Keysym::R => tool(Tool::Rect),
+        Keysym::e | Keysym::E => tool(Tool::Ellipse),
+        Keysym::p | Keysym::P => tool(Tool::Pen),
+        Keysym::m | Keysym::M => tool(Tool::Marker),
+        Keysym::f | Keysym::F => Some(EditCommand::ToggleFill),
+        Keysym::C => Some(EditCommand::PrevColor),
+        Keysym::c if modifiers.shift => Some(EditCommand::PrevColor),
+        Keysym::c => Some(EditCommand::NextColor),
+        Keysym::w | Keysym::W => Some(EditCommand::CycleWidth),
+        Keysym::bracketright => Some(EditCommand::Wider),
+        Keysym::bracketleft => Some(EditCommand::Narrower),
         _ => None,
     }
 }
@@ -218,13 +950,30 @@ pub fn annotate(mut command: SessionCommand, editor: Option<&Editor>) -> Session
 }
 
 /// What a pointer drag in the editor is doing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Drag {
-    /// Drawing the last shape, from `start`.
-    Drawing { start: (i32, i32) },
+    /// Drawing the last shape, from `start`; the pointer is at `at`.
+    Drawing { start: (i32, i32), at: (i32, i32) },
     /// Moving the selected shape, which was `original` when the pointer was
     /// pressed at `start`.
     Moving { original: Shape, start: (i32, i32) },
+    /// Dragging `handle` of the selected shape, which was `original` when
+    /// it was pressed; the pointer is at `at`.
+    Resizing {
+        original: Shape,
+        handle: Handle,
+        at: (i32, i32),
+    },
+}
+
+/// What a handle on the selected shape's frame drags.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Handle {
+    /// A corner or the middle of a side of a box or ellipse: for each axis,
+    /// the near (`false`) or far (`true`) side it moves, or none.
+    Side(Option<bool>, Option<bool>),
+    /// The start (`false`) or end (`true`) of a line or arrow.
+    End(bool),
 }
 
 /// The shapes on one confirmed area, with their undo and redo history.
@@ -240,14 +989,28 @@ pub struct Editor {
     drag: Option<Drag>,
     /// How near the pointer must be to a stroke to grab it, in crop pixels.
     tolerance: i32,
-    color: u32,
-    width: u32,
+    tools: Tools,
+    palette: Vec<u32>,
+    /// Which of `palette` `tools.color` is.
+    color_index: usize,
+    /// Shift is held: squares, circles and 45° lines.
+    constrain: bool,
     /// Bumped on every change that shows.
     revision: u64,
     /// The crop pixels each revision changed.
     log: Vec<(u64, Rect)>,
     /// Revisions up to this one are no longer in `log`.
     floor: u64,
+    /// The shapes as last drawn on screen, kept for the next damage rect.
+    layer: RefCell<Option<Layer>>,
+}
+
+/// Every shape rasterized onto the whole on-screen area of the crop.
+#[derive(Clone, Debug)]
+struct Layer {
+    revision: u64,
+    annotations: Annotations,
+    pixmap: Pixmap,
 }
 
 impl Editor {
@@ -263,12 +1026,26 @@ impl Editor {
             selected: None,
             drag: None,
             tolerance: tolerance.max(1),
-            color: DEFAULT_COLOR,
-            width: DEFAULT_WIDTH,
+            tools: Tools::default(),
+            palette: FIXED_COLORS.to_vec(),
+            color_index: 0,
+            constrain: false,
             revision: 0,
             log: Vec::new(),
             floor: 0,
+            layer: RefCell::new(None),
         }
+    }
+
+    /// The editor drawing in the first of `palette`, cycling through it;
+    /// an empty one keeps the default.
+    pub fn with_palette(mut self, palette: Vec<u32>) -> Self {
+        if let Some(&first) = palette.first() {
+            self.palette = palette;
+            self.color_index = 0;
+            self.tools.color = first;
+        }
+        self
     }
 
     pub fn crop(&self) -> (u32, u32) {
@@ -277,6 +1054,11 @@ impl Editor {
 
     pub fn shapes(&self) -> &[Shape] {
         &self.shapes
+    }
+
+    /// What the next shape is drawn with.
+    pub fn tools(&self) -> Tools {
+        self.tools
     }
 
     #[cfg(test)]
@@ -316,7 +1098,81 @@ impl Editor {
         )
     }
 
-    /// A press at `point`: grab the shape under it to move it, or else start
+    /// The shape the current tool draws from `start` to `point`, Shift
+    /// applied.
+    fn new_shape(&self, start: (i32, i32), point: (i32, i32)) -> Shape {
+        let Tools {
+            tool,
+            fill,
+            color,
+            width,
+        } = self.tools;
+        let constrain = |f: Constraint| {
+            if self.constrain {
+                f(start, point, self.crop)
+            } else {
+                point
+            }
+        };
+        let stroke = || {
+            if start == point {
+                vec![start]
+            } else {
+                vec![start, point]
+            }
+        };
+        match tool {
+            Tool::Rect => Shape::rect(start, constrain(square), color, width).filled(fill),
+            Tool::Ellipse => Shape::ellipse(start, constrain(square), color, width).filled(fill),
+            Tool::Line => Shape::line(start, constrain(snap45), color, width),
+            Tool::Arrow => Shape::arrow(start, constrain(snap45), color, width),
+            Tool::Pen => Shape::pen(stroke(), color, width),
+            Tool::Marker => Shape::marker(stroke(), color, width),
+        }
+    }
+
+    /// The handle of the selected shape nearest `point`, within the grab
+    /// tolerance.
+    fn handle_at(&self, point: (i32, i32)) -> Option<Handle> {
+        let shape = self.shapes.get(self.selected?)?;
+        shape
+            .handles()
+            .into_iter()
+            .map(|(handle, (x, y))| (handle, (x - point.0).abs().max((y - point.1).abs())))
+            .filter(|&(_, d)| d <= self.tolerance)
+            .min_by_key(|&(_, d)| d)
+            .map(|(handle, _)| handle)
+    }
+
+    /// The selected shape's frame and handles, in crop pixels, kept on its
+    /// bounds: what to repaint when it is selected, moved or let go.
+    fn frame_damage(&self, shape: &Shape) -> Vec<Rect> {
+        let b = shape.bounds();
+        let edge = |x0: usize, y0: usize, x1: usize, y1: usize| Rect::new(x0, y0, x1, y1);
+        let mut rects = vec![
+            edge(b.x0, b.y0, b.x1, b.y0 + 1),
+            edge(b.x0, b.y1.saturating_sub(1), b.x1, b.y1),
+            edge(b.x0, b.y0, b.x0 + 1, b.y1),
+            edge(b.x1.saturating_sub(1), b.y0, b.x1, b.y1),
+        ];
+        rects.extend(
+            shape
+                .handles()
+                .into_iter()
+                .map(|(_, p)| self.handle_rect(shape, p)),
+        );
+        rects
+    }
+
+    /// The square drawn for a handle at `point`, kept on the shape's bounds.
+    fn handle_rect(&self, shape: &Shape, (x, y): (i32, i32)) -> Rect {
+        let r = (self.tolerance / 2).max(2);
+        let c = |v: i32| v.max(0) as usize;
+        Rect::new(c(x - r), c(y - r), c(x + r + 1), c(y + r + 1)).intersect(&shape.bounds())
+    }
+
+    /// A press at `point`: drag a handle of the selected shape, grab the
+    /// selected shape or the one under the pointer to move it, or else start
     /// drawing a new one there.
     pub fn press(&mut self, point: (i32, i32)) {
         if self.drag.is_some() {
@@ -324,20 +1180,34 @@ impl Editor {
         }
         let point = self.clamp_point(point);
         self.pending = Some(self.shapes.clone());
-        match self.shape_at(point) {
+        if let (Some(index), Some(handle)) = (self.selected, self.handle_at(point)) {
+            self.drag = Some(Drag::Resizing {
+                original: self.shapes[index].clone(),
+                handle,
+                at: point,
+            });
+            return;
+        }
+        let selected = self
+            .selected
+            .filter(|&i| self.shapes[i].grabs(point, self.tolerance));
+        match selected.or_else(|| self.shape_at(point)) {
             Some(index) => {
                 self.select(Some(index));
                 self.drag = Some(Drag::Moving {
-                    original: self.shapes[index],
+                    original: self.shapes[index].clone(),
                     start: point,
                 });
             }
             None => {
                 self.select(None);
-                let shape = Shape::rect(point, point, self.color, self.width);
-                self.shapes.push(shape);
+                let shape = self.new_shape(point, point);
                 self.changed(shape.damage());
-                self.drag = Some(Drag::Drawing { start: point });
+                self.shapes.push(shape);
+                self.drag = Some(Drag::Drawing {
+                    start: point,
+                    at: point,
+                });
             }
         }
     }
@@ -345,12 +1215,27 @@ impl Editor {
     /// The pointer moved to `point` while pressed.
     pub fn motion(&mut self, point: (i32, i32)) {
         let point = self.clamp_point(point);
-        let (index, shape) = match self.drag {
+        let (index, shape) = match &mut self.drag {
             None => return,
-            Some(Drag::Drawing { start }) => (
-                self.shapes.len() - 1,
-                Shape::rect(start, point, self.color, self.width),
-            ),
+            Some(Drag::Drawing { start, at }) => {
+                *at = point;
+                let start = *start;
+                let index = self.shapes.len() - 1;
+                let last = &mut self.shapes[index];
+                let margin = last.margin();
+                if let ShapeKind::Pen { points } | ShapeKind::Marker { points } = &mut last.kind {
+                    // A freehand stroke grows by the new piece only.
+                    let Some(&prev) = points.last() else {
+                        return;
+                    };
+                    if prev != point {
+                        points.push(point);
+                        self.changed(polyline_damage(&[prev, point], margin));
+                    }
+                    return;
+                }
+                (index, self.new_shape(start, point))
+            }
             Some(Drag::Moving { original, start }) => {
                 let Some(index) = self.selected else {
                     return;
@@ -359,15 +1244,48 @@ impl Editor {
                 let (dx, dy) = original.clamp_delta(delta, self.crop);
                 (index, original.translated(dx, dy))
             }
+            Some(Drag::Resizing {
+                original,
+                handle,
+                at,
+            }) => {
+                let Some(index) = self.selected else {
+                    return;
+                };
+                *at = point;
+                (
+                    index,
+                    original.resized(*handle, point, self.constrain, self.crop),
+                )
+            }
         };
-        let old = std::mem::replace(&mut self.shapes[index], shape);
-        if old != shape {
-            self.changed(old.damage().into_iter().chain(shape.damage()));
+        if self.shapes[index] != shape {
+            let old = std::mem::replace(&mut self.shapes[index], shape);
+            let mut rects = old.damage();
+            rects.extend(self.shapes[index].damage());
+            if self.selected == Some(index) {
+                rects.extend(self.frame_damage(&old));
+                rects.extend(self.frame_damage(&self.shapes[index]));
+            }
+            self.changed(rects);
+        }
+    }
+
+    /// Shift went down or up: the shape being drawn follows at once.
+    pub fn set_constrain(&mut self, on: bool) {
+        if self.constrain == on {
+            return;
+        }
+        self.constrain = on;
+        if let Some(Drag::Drawing { at, .. } | Drag::Resizing { at, .. }) = self.drag {
+            self.motion(at);
         }
     }
 
     /// The press ended at `point`.  A shape too small to see is dropped; a
-    /// shape that did not move leaves no step to undo.
+    /// shape that did not move leaves no step to undo.  A new box, ellipse,
+    /// line or arrow stays selected, to move or resize at once; a freehand
+    /// stroke does not, so the next one can start on top of it.
     pub fn release(&mut self, point: (i32, i32)) {
         self.motion(point);
         let (Some(drag), Some(before)) = (self.drag.take(), self.pending.take()) else {
@@ -376,14 +1294,20 @@ impl Editor {
         let keep = match drag {
             Drag::Drawing { .. } => match self.shapes.last() {
                 Some(shape) if shape.is_degenerate() => {
-                    let shape = *shape;
+                    let damage = shape.damage();
                     self.shapes.pop();
-                    self.changed(shape.damage());
+                    self.changed(damage);
                     false
                 }
-                _ => true,
+                Some(shape) => {
+                    if !matches!(shape.kind, ShapeKind::Pen { .. } | ShapeKind::Marker { .. }) {
+                        self.select(Some(self.shapes.len() - 1));
+                    }
+                    true
+                }
+                None => true,
             },
-            Drag::Moving { .. } => before != self.shapes,
+            Drag::Moving { .. } | Drag::Resizing { .. } => before != self.shapes,
         };
         if keep {
             self.undo.push(before);
@@ -399,14 +1323,39 @@ impl Editor {
         }
     }
 
-    /// Carry out a command.  `true` when it changed anything.
+    /// Carry out a command.  `true` when it changed anything: the shapes,
+    /// or what the next one is drawn with.
     pub fn apply(&mut self, command: EditCommand) -> bool {
+        let before = self.tools;
         match command {
-            EditCommand::Undo => self.undo(),
-            EditCommand::Redo => self.redo(),
-            EditCommand::Delete => self.delete_selected(),
-            EditCommand::Rect | EditCommand::Back => false,
+            EditCommand::Undo => return self.undo(),
+            EditCommand::Redo => return self.redo(),
+            EditCommand::Delete => return self.delete_selected(),
+            EditCommand::Back => return false,
+            EditCommand::Tool(tool) => self.tools.tool = tool,
+            EditCommand::ToggleFill => self.tools.fill = !self.tools.fill,
+            EditCommand::NextColor | EditCommand::PrevColor => {
+                let n = self.palette.len();
+                let step = if command == EditCommand::NextColor {
+                    1
+                } else {
+                    n - 1
+                };
+                self.color_index = (self.color_index + step) % n;
+                self.tools.color = self.palette[self.color_index];
+            }
+            EditCommand::Wider => self.tools.width = (self.tools.width + 1).min(MAX_WIDTH),
+            EditCommand::Narrower => {
+                self.tools.width = self.tools.width.saturating_sub(1).max(MIN_WIDTH)
+            }
+            EditCommand::CycleWidth => {
+                self.tools.width = WIDTHS
+                    .into_iter()
+                    .find(|&w| w > self.tools.width)
+                    .unwrap_or(WIDTHS[0]);
+            }
         }
+        self.tools != before
     }
 
     pub fn undo(&mut self) -> bool {
@@ -463,11 +1412,12 @@ impl Editor {
         if self.selected == index {
             return;
         }
+        // The frame goes round the shape's bounds.
         let frames = [self.selected, index]
             .into_iter()
             .flatten()
             .filter_map(|i| self.shapes.get(i))
-            .flat_map(Shape::damage)
+            .flat_map(|shape| self.frame_damage(shape))
             .collect::<Vec<_>>();
         self.selected = index;
         self.changed(frames);
@@ -489,6 +1439,40 @@ impl Editor {
         Some(rects)
     }
 
+    /// The shapes rasterized for `annotations`, redrawn only when they or
+    /// the area changed.  The layer covers the crop's whole area, as the
+    /// export does: tiny-skia clips a path that crosses its pixmap's edge,
+    /// which moves its antialiasing, so any other layer would not match.
+    fn layer_for<'a>(
+        &self,
+        layer: &'a mut Option<Layer>,
+        annotations: &Annotations,
+    ) -> Option<&'a Layer> {
+        let fresh = layer
+            .as_ref()
+            .is_some_and(|l| l.revision == self.revision && l.annotations == *annotations);
+        if !fresh {
+            let Rect { x0, y0, x1, y1 } = annotations.rect;
+            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            let mut pixmap = match layer.take() {
+                Some(l) if (l.pixmap.width(), l.pixmap.height()) == (w, h) => {
+                    let mut pixmap = l.pixmap;
+                    pixmap.fill(tiny_skia::Color::TRANSPARENT);
+                    pixmap
+                }
+                _ => Pixmap::new(w, h)?,
+            };
+            let (sx, sy) = scale_of(annotations);
+            rasterize(&self.shapes, &mut pixmap, Transform::from_scale(sx, sy));
+            *layer = Some(Layer {
+                revision: self.revision,
+                annotations: *annotations,
+                pixmap,
+            });
+        }
+        layer.as_ref()
+    }
+
     /// Draw the shapes and the selected shape's frame into the `width` ×
     /// `height` premultiplied ARGB `pixels`, inside `clip`, where
     /// `annotations` puts the crop.
@@ -508,38 +1492,21 @@ impl Editor {
         if region.is_empty() {
             return;
         }
-        let shown: Vec<Shape> = self
-            .shapes
-            .iter()
-            .filter(|s| {
-                !to_buffer(s.bounds(), annotations)
-                    .intersect(&region)
-                    .is_empty()
-            })
-            .copied()
-            .collect();
-        if !shown.is_empty()
-            && let Some(mut pixmap) = Pixmap::new(
-                (region.x1 - region.x0) as u32,
-                (region.y1 - region.y0) as u32,
-            )
-        {
-            let (sx, sy) = scale_of(annotations);
-            let transform = Transform::from_translate(
-                annotations.rect.x0 as f32 - region.x0 as f32,
-                annotations.rect.y0 as f32 - region.y0 as f32,
-            )
-            .pre_scale(sx, sy);
-            rasterize(&shown, &mut pixmap, transform);
-            render::blit_argb(
-                pixels,
-                width,
-                height,
-                &pixmap,
-                region.x0 as i32,
-                region.y0 as i32,
-                region,
-            );
+        if !self.shapes.is_empty() {
+            let mut layer = self.layer.borrow_mut();
+            let layer = self.layer_for(&mut layer, annotations);
+            if let Some(layer) = layer {
+                let a = annotations.rect;
+                render::blit_argb(
+                    pixels,
+                    width,
+                    height,
+                    &layer.pixmap,
+                    a.x0 as i32,
+                    a.y0 as i32,
+                    region,
+                );
+            }
         }
         if let Some(shape) = self.selected.and_then(|i| self.shapes.get(i)) {
             let frame = to_buffer(shape.bounds(), annotations);
@@ -557,6 +1524,19 @@ impl Editor {
                 }
                 for y in edge.y0..edge.y1 {
                     pixels[y * width + edge.x0..y * width + edge.x1].fill(accent);
+                }
+            }
+            for (_, point) in shape.handles() {
+                let square = self.handle_rect(shape, point);
+                if square.is_empty() {
+                    continue;
+                }
+                let square = to_buffer(square, annotations).intersect(&region);
+                if square.is_empty() {
+                    continue;
+                }
+                for y in square.y0..square.y1 {
+                    pixels[y * width + square.x0..y * width + square.x1].fill(accent);
                 }
             }
         }
@@ -641,6 +1621,19 @@ mod tests {
         Editor::new((400, 300), 6)
     }
 
+    #[test]
+    fn each_tool_is_picked_by_the_first_letter_of_its_label() {
+        for tool in Tool::ALL {
+            let letter = tool.label().chars().next().unwrap().to_ascii_lowercase();
+            let key = Keysym::new(letter as u32);
+            assert_eq!(
+                edit_key(key, KeyModifiers::default()),
+                Some(EditCommand::Tool(tool)),
+                "{tool:?}"
+            );
+        }
+    }
+
     /// Draw a rectangle from `a` to `b`.
     fn draw(editor: &mut Editor, a: (i32, i32), b: (i32, i32)) {
         editor.press(a);
@@ -657,7 +1650,8 @@ mod tests {
                 x0: 10,
                 y0: 20,
                 x1: 50,
-                y1: 40
+                y1: 40,
+                fill: false
             }
         );
         // Half the 4 px stroke plus a pixel of antialiasing each way.
@@ -752,10 +1746,10 @@ mod tests {
     fn a_shape_is_selected_moved_and_deleted() {
         let mut editor = editor();
         draw(&mut editor, (10, 10), (100, 80));
-        editor.press((10, 40));
+        editor.press((10, 25));
         assert_eq!(editor.selected(), Some(0));
-        editor.motion((30, 50));
-        editor.release((40, 60));
+        editor.motion((30, 35));
+        editor.release((40, 45));
         assert_eq!(
             editor.shapes()[0],
             Shape::rect((40, 30), (130, 100), RED, 4)
@@ -780,6 +1774,154 @@ mod tests {
         assert!(!editor.apply(EditCommand::Delete));
         assert!(editor.apply(EditCommand::Undo));
         assert_eq!(editor.shapes().len(), 1);
+    }
+
+    #[test]
+    fn a_drawn_box_or_line_stays_selected_and_a_stroke_does_not() {
+        for tool in Tool::ALL {
+            let mut editor = editor();
+            editor.apply(EditCommand::Tool(tool));
+            draw(&mut editor, (50, 50), (150, 120));
+            let freehand = matches!(tool, Tool::Pen | Tool::Marker);
+            assert_eq!(editor.selected(), (!freehand).then_some(0), "{tool:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_inside_the_selected_shape_moves_it() {
+        let mut editor = editor();
+        draw(&mut editor, (10, 10), (100, 80));
+        editor.press((55, 45));
+        editor.release((75, 55));
+        assert_eq!(editor.shapes(), &[Shape::rect((30, 20), (120, 90), RED, 4)]);
+        // A click on nothing lets go of it; inside a box that is not
+        // selected, a press draws a new one.
+        editor.press((300, 250));
+        editor.release((300, 250));
+        assert_eq!(editor.selected(), None);
+        editor.press((75, 55));
+        editor.release((95, 65));
+        assert_eq!(editor.shapes().len(), 2);
+    }
+
+    #[test]
+    fn a_selected_stroke_is_grabbed_anywhere_in_its_frame() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Pen));
+        draw(&mut editor, (10, 10), (100, 100));
+        let stroke = editor.shapes()[0].clone();
+        editor.press((55, 55));
+        editor.release((55, 55));
+        assert_eq!(editor.selected(), Some(0));
+        editor.press((90, 20));
+        editor.release((100, 30));
+        assert_eq!(editor.shapes(), &[stroke.translated(10, 10)]);
+    }
+
+    #[test]
+    fn the_selected_box_resizes_from_its_handles() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Ellipse));
+        draw(&mut editor, (10, 10), (100, 80));
+        // A corner.
+        editor.press((100, 80));
+        editor.release((150, 120));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((10, 10), (150, 120), RED, 4)
+        );
+        // The middle of a side moves that side only.
+        editor.press((10, 65));
+        editor.release((40, 0));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((40, 10), (150, 120), RED, 4)
+        );
+        // Past the other side it turns over.
+        editor.press((40, 10));
+        editor.release((200, 150));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((150, 120), (200, 150), RED, 4)
+        );
+        assert_eq!(editor.selected(), Some(0));
+        // Shift keeps a corner square.
+        editor.press((200, 150));
+        editor.set_constrain(true);
+        editor.release((260, 170));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((150, 120), (260, 230), RED, 4)
+        );
+        // Each resize is one step.
+        for _ in 0..4 {
+            assert!(editor.undo());
+        }
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((10, 10), (100, 80), RED, 4)
+        );
+    }
+
+    #[test]
+    fn a_selected_line_moves_each_end_on_its_own() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Arrow));
+        draw(&mut editor, (20, 20), (200, 100));
+        editor.press((200, 100));
+        editor.release((250, 150));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::arrow((20, 20), (250, 150), RED, 4)
+        );
+        editor.press((20, 20));
+        editor.release((0, 0));
+        assert_eq!(editor.shapes()[0], Shape::arrow((0, 0), (250, 150), RED, 4));
+        // The middle of it still moves it whole.
+        editor.press((125, 75));
+        editor.release((135, 75));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::arrow((10, 0), (260, 150), RED, 4)
+        );
+    }
+
+    #[test]
+    fn moving_or_resizing_the_selected_shape_repaints_its_frame_and_handles() {
+        let (w, h) = (400usize, 300usize);
+        let accent = 0xff0a_84ff;
+        let annotations = |editor: &Editor| Annotations {
+            rect: Rect::new(0, 0, w, h),
+            crop: (w as u32, h as u32),
+            revision: editor.revision(),
+        };
+        let full = |editor: &Editor| {
+            let mut px = vec![0u32; w * h];
+            let a = annotations(editor);
+            editor.draw(&mut px, w, h, &a, a.rect, accent);
+            px
+        };
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Ellipse));
+        draw(&mut editor, (50, 50), (250, 200));
+        for (from, to) in [((150, 125), (190, 150)), ((290, 225), (330, 280))] {
+            let mut px = full(&editor);
+            let rev = editor.revision();
+            editor.press(from);
+            editor.motion(to);
+            let a = annotations(&editor);
+            for rect in editor.damage_since(rev).unwrap() {
+                let rect = to_buffer(rect, &a);
+                for y in rect.y0..rect.y1 {
+                    px[y * w + rect.x0..y * w + rect.x1].fill(0);
+                }
+                editor.draw(&mut px, w, h, &a, rect, accent);
+            }
+            let want = full(&editor);
+            let stale = (0..w * h).filter(|&i| px[i] != want[i]).count();
+            assert_eq!(stale, 0, "{from:?} -> {to:?}");
+            editor.release(to);
+        }
     }
 
     #[test]
@@ -823,7 +1965,38 @@ mod tests {
         assert_eq!(edit_key(Keysym::Delete, none), Some(EditCommand::Delete));
         assert_eq!(edit_key(Keysym::BackSpace, none), Some(EditCommand::Delete));
         assert_eq!(edit_key(Keysym::Escape, none), Some(EditCommand::Back));
-        assert_eq!(edit_key(Keysym::r, none), Some(EditCommand::Rect));
+        let shift = KeyModifiers {
+            shift: true,
+            ..none
+        };
+        for (key, tool) in [
+            (Keysym::a, Tool::Arrow),
+            (Keysym::l, Tool::Line),
+            (Keysym::r, Tool::Rect),
+            (Keysym::R, Tool::Rect),
+            (Keysym::e, Tool::Ellipse),
+            (Keysym::p, Tool::Pen),
+            (Keysym::m, Tool::Marker),
+        ] {
+            assert_eq!(
+                edit_key(key, none),
+                Some(EditCommand::Tool(tool)),
+                "{key:?}"
+            );
+        }
+        assert_eq!(edit_key(Keysym::f, none), Some(EditCommand::ToggleFill));
+        assert_eq!(edit_key(Keysym::c, none), Some(EditCommand::NextColor));
+        assert_eq!(edit_key(Keysym::C, shift), Some(EditCommand::PrevColor));
+        assert_eq!(edit_key(Keysym::w, none), Some(EditCommand::CycleWidth));
+        assert_eq!(
+            edit_key(Keysym::bracketright, none),
+            Some(EditCommand::Wider)
+        );
+        assert_eq!(
+            edit_key(Keysym::bracketleft, none),
+            Some(EditCommand::Narrower)
+        );
+        assert_eq!(edit_key(Keysym::a, ctrl), None);
         assert_eq!(edit_key(Keysym::z, none), None);
     }
 
@@ -842,15 +2015,15 @@ mod tests {
         assert_eq!(editor.damage_since(drawn), Some(Vec::new()));
 
         // Moving damages where the shape was and where it is.
-        editor.press((10, 40));
+        editor.press((10, 25));
         let grabbed = editor.revision();
-        editor.motion((20, 40));
+        editor.motion((20, 25));
         let moved = Shape::rect((20, 10), (110, 80), RED, 4);
         let damage = editor.damage_since(grabbed).unwrap();
         for band in first.damage().into_iter().chain(moved.damage()) {
             assert!(damage.contains(&band), "{band:?} missing");
         }
-        editor.release((20, 40));
+        editor.release((20, 25));
 
         // Undo damages what it took back.
         let before = editor.revision();
@@ -915,6 +2088,13 @@ mod tests {
             Shape::rect((5, 5), (40, 30), RED, 4),
             Shape::rect((20, 10), (58, 38), 0x8020_c0ff, 3),
             Shape::rect((-10, 12), (30, 50), 0xff00_ff00, 2),
+            Shape::rect((40, 2), (55, 12), 0xff00_80ff, 2).filled(true),
+            Shape::ellipse((2, 20), (30, 38), 0xffff_cc00, 3),
+            Shape::ellipse((35, 25), (58, 39), 0xc0ff_ffff, 1).filled(true),
+            Shape::line((0, 39), (59, 0), 0xff00_0000, 2),
+            Shape::arrow((5, 35), (50, 8), 0xffff_ffff, 2),
+            Shape::pen(vec![(3, 3), (12, 20), (25, 6), (44, 33)], 0xff80_00ff, 3),
+            Shape::marker(vec![(0, 18), (30, 22), (60, 18)], 0xffff_ff00, 3),
         ];
         let mut editor = Editor::new((60, 40), 6);
         editor.shapes.extend(shapes);
@@ -1005,7 +2185,11 @@ mod tests {
             Some(SessionCommand::Capture)
         );
         assert_eq!(session_key(Keysym::space, none), None);
-        assert_eq!(session_key(Keysym::e, none), None);
+        assert_eq!(
+            session_key(Keysym::e, none),
+            Some(SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse)))
+        );
+        assert_eq!(session_key(Keysym::q, none), None);
     }
 
     #[test]
@@ -1033,5 +2217,327 @@ mod tests {
             annotate(SessionCommand::Cancel, Some(&editor)),
             SessionCommand::Cancel
         );
+    }
+
+    /// Every pixel `shapes` paint on a `w` × `h` canvas.
+    fn painted(shapes: &[Shape], w: u32, h: u32) -> Vec<(usize, usize, u8)> {
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        rasterize(shapes, &mut pixmap, Transform::identity());
+        pixmap
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(_, px)| px.alpha() > 0)
+            .map(|(i, px)| (i % w as usize, i / w as usize, px.alpha()))
+            .collect()
+    }
+
+    fn inside(rects: &[Rect], (x, y): (usize, usize)) -> bool {
+        rects
+            .iter()
+            .any(|r| (r.x0..r.x1).contains(&x) && (r.y0..r.y1).contains(&y))
+    }
+
+    fn one_of_each() -> Vec<Shape> {
+        vec![
+            Shape::rect((10, 10), (50, 40), RED, 3),
+            Shape::rect((60, 10), (100, 40), RED, 3).filled(true),
+            Shape::ellipse((10, 50), (50, 85), RED, 3),
+            Shape::ellipse((60, 50), (110, 85), RED, 2).filled(true),
+            Shape::line((5, 5), (115, 60), RED, 5),
+            Shape::arrow((110, 85), (20, 20), RED, 3),
+            Shape::pen(
+                vec![(5, 80), (30, 60), (31, 61), (70, 88), (115, 5)],
+                RED,
+                4,
+            ),
+            Shape::marker(vec![(10, 30), (60, 32), (110, 30)], RED, 4),
+        ]
+    }
+
+    #[test]
+    fn every_tool_draws_inside_its_damage_and_bounds() {
+        for shape in one_of_each() {
+            let px = painted(std::slice::from_ref(&shape), 120, 90);
+            assert!(px.len() > 20, "{:?} drew {} pixels", shape.kind, px.len());
+            let damage = shape.damage();
+            let bounds = [shape.bounds()];
+            for &(x, y, _) in &px {
+                assert!(
+                    inside(&damage, (x, y)),
+                    "{:?}: ({x}, {y}) undamaged",
+                    shape.kind
+                );
+                assert!(
+                    inside(&bounds, (x, y)),
+                    "{:?}: ({x}, {y}) out of bounds",
+                    shape.kind
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_strokes_damage_strips_not_their_whole_box() {
+        let shapes = [
+            Shape::ellipse((10, 10), (390, 290), RED, 4),
+            Shape::line((0, 0), (400, 300), RED, 4),
+            Shape::pen(vec![(0, 0), (400, 300), (0, 300)], RED, 4),
+        ];
+        for shape in shapes {
+            let area: usize = shape.damage().iter().map(Rect::area).sum();
+            assert!(
+                area < shape.bounds().area() / 2,
+                "{:?}: {area} of {}",
+                shape.kind,
+                shape.bounds().area()
+            );
+            let damage = shape.damage();
+            for (x, y, _) in painted(std::slice::from_ref(&shape), 400, 300) {
+                assert!(inside(&damage, (x, y)), "{:?}: ({x}, {y})", shape.kind);
+            }
+        }
+    }
+
+    #[test]
+    fn big_shapes_damage_a_bounded_number_of_strips() {
+        // A frame that damages more than the overlay's limit repaints the
+        // whole screen, so a big shape's damage must stay a few strips.
+        let (w, h) = (2000, 1500);
+        let zigzag: Vec<(i32, i32)> = (0..200)
+            .map(|i| (i * 10, if i % 2 == 0 { 20 } else { 1480 }))
+            .collect();
+        let shapes = [
+            Shape::ellipse((10, 10), (1990, 1490), RED, 4),
+            Shape::ellipse((300, 400), (1300, 1000), RED, 4),
+            Shape::line((0, 0), (2000, 1500), RED, 4),
+            Shape::arrow((1990, 1490), (5, 5), RED, 6),
+            Shape::pen(zigzag.clone(), RED, 4),
+            Shape::marker(zigzag, RED, 8),
+        ];
+        for shape in shapes {
+            let damage = shape.damage();
+            assert!(
+                damage.len() <= MAX_DAMAGE_PIECES + 1,
+                "{:?}: {} rects",
+                shape.kind,
+                damage.len()
+            );
+            for (x, y, _) in painted(std::slice::from_ref(&shape), w, h) {
+                assert!(inside(&damage, (x, y)), "{:?}: ({x}, {y})", shape.kind);
+            }
+        }
+        let mid = Shape::ellipse((300, 400), (1300, 1000), RED, 4);
+        let area: usize = mid.damage().iter().map(Rect::area).sum();
+        assert!(area < (w * h / 8) as usize, "{area}");
+    }
+
+    #[test]
+    fn fill_paints_the_inside_of_rects_and_ellipses() {
+        let at = |shape: Shape, p: (usize, usize)| {
+            painted(&[shape], 120, 90)
+                .iter()
+                .any(|&(x, y, _)| (x, y) == p)
+        };
+        assert!(!at(Shape::rect((10, 10), (50, 40), RED, 3), (30, 25)));
+        assert!(at(
+            Shape::rect((10, 10), (50, 40), RED, 3).filled(true),
+            (30, 25)
+        ));
+        assert!(!at(Shape::ellipse((10, 10), (50, 40), RED, 3), (30, 25)));
+        assert!(at(
+            Shape::ellipse((10, 10), (50, 40), RED, 3).filled(true),
+            (30, 25)
+        ));
+        // An ellipse leaves its box's corners alone.
+        assert!(!at(
+            Shape::ellipse((10, 10), (50, 40), RED, 3).filled(true),
+            (12, 12)
+        ));
+        // Fill means nothing to a line.
+        assert_eq!(
+            Shape::line((1, 1), (9, 9), RED, 2).filled(true),
+            Shape::line((1, 1), (9, 9), RED, 2)
+        );
+    }
+
+    #[test]
+    fn an_arrow_has_a_head_where_it_ends() {
+        let arrow = painted(&[Shape::arrow((10, 45), (110, 45), RED, 3)], 120, 90);
+        let line = painted(&[Shape::line((10, 45), (110, 45), RED, 3)], 120, 90);
+        let near_tip = |px: &[(usize, usize, u8)]| px.iter().any(|&(x, y, _)| x == 99 && y == 49);
+        assert!(near_tip(&arrow));
+        assert!(!near_tip(&line));
+        // No head at the tail.
+        assert!(!arrow.iter().any(|&(x, y, _)| x == 14 && y == 50));
+    }
+
+    #[test]
+    fn the_marker_is_a_wide_translucent_stroke() {
+        let marker = Shape::marker(vec![(10, 45), (110, 45)], RED, 4);
+        assert!(marker.width > 4);
+        let alpha = (marker.color >> 24) as u8;
+        assert!(alpha > 0 && alpha < 160, "{alpha:#x}");
+        assert_eq!(marker.color & 0x00ff_ffff, RED & 0x00ff_ffff);
+        let px = painted(&[marker], 120, 90);
+        assert!(px.iter().all(|&(_, _, a)| a <= alpha));
+        assert!(px.iter().any(|&(x, y, _)| (x, y) == (60, 45 + 5)));
+    }
+
+    #[test]
+    fn shift_makes_squares() {
+        let crop = (400, 300);
+        assert_eq!(square((10, 10), (50, 30), crop), (50, 50));
+        assert_eq!(square((100, 100), (60, 130), crop), (60, 140));
+        assert_eq!(square((100, 100), (100, 100), crop), (100, 100));
+        // Kept inside the crop: the side shrinks to the room there is.
+        assert_eq!(square((10, 10), (50, 300), (400, 100)), (100, 100));
+        assert_eq!(square((390, 10), (100, 50), crop), (100, 300));
+    }
+
+    #[test]
+    fn shift_snaps_lines_to_45_degrees() {
+        let crop = (400, 300);
+        assert_eq!(snap45((10, 10), (100, 14), crop), (100, 10));
+        assert_eq!(snap45((10, 10), (12, 90), crop), (10, 90));
+        assert_eq!(snap45((10, 10), (60, 50), crop), (55, 55));
+        assert_eq!(snap45((100, 100), (60, 140), crop), (60, 140));
+        assert_eq!(snap45((100, 100), (130, 50), crop), (140, 60));
+        // A diagonal stops at the crop's edge.
+        assert_eq!(snap45((10, 10), (200, 95), (400, 100)), (100, 100));
+    }
+
+    #[test]
+    fn holding_shift_constrains_the_shape_being_drawn() {
+        let mut editor = editor();
+        editor.press((10, 10));
+        editor.motion((50, 30));
+        editor.set_constrain(true);
+        assert_eq!(editor.shapes()[0], Shape::rect((10, 10), (50, 50), RED, 4));
+        editor.set_constrain(false);
+        assert_eq!(editor.shapes()[0], Shape::rect((10, 10), (50, 30), RED, 4));
+        editor.release((50, 30));
+
+        editor.apply(EditCommand::Tool(Tool::Line));
+        editor.set_constrain(true);
+        editor.press((100, 100));
+        editor.release((200, 108));
+        assert_eq!(
+            editor.shapes()[1],
+            Shape::line((100, 100), (200, 100), RED, 4)
+        );
+    }
+
+    #[test]
+    fn the_pen_follows_the_pointer_and_damages_each_new_piece() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Pen));
+        editor.press((10, 10));
+        editor.motion((20, 15));
+        editor.motion((20, 15));
+        editor.motion((200, 150));
+        let before = editor.revision();
+        editor.motion((205, 150));
+        let damage = editor.damage_since(before).unwrap();
+        let area: usize = damage.iter().map(Rect::area).sum();
+        assert!(area < 400, "{area}");
+        editor.release((205, 150));
+        assert_eq!(
+            editor.shapes()[0].kind,
+            ShapeKind::Pen {
+                points: vec![(10, 10), (20, 15), (200, 150), (205, 150)]
+            }
+        );
+        // Moving it moves every point.
+        editor.press((110, 82));
+        editor.release((120, 92));
+        assert_eq!(
+            editor.shapes()[0].kind,
+            ShapeKind::Pen {
+                points: vec![(20, 20), (30, 25), (210, 160), (215, 160)]
+            }
+        );
+        assert!(editor.can_undo());
+    }
+
+    #[test]
+    fn each_tool_is_hit_on_what_it_draws() {
+        let line = Shape::line((10, 10), (110, 10), RED, 2);
+        assert!(line.hit((60, 14), 4));
+        assert!(!line.hit((60, 30), 4));
+        assert!(!line.hit((130, 10), 4));
+        let ellipse = Shape::ellipse((10, 10), (110, 70), RED, 2);
+        assert!(ellipse.hit((110, 40), 4));
+        assert!(ellipse.hit((60, 12), 4));
+        assert!(!ellipse.hit((60, 40), 4));
+        assert!(!ellipse.hit((14, 14), 4));
+        assert!(ellipse.clone().filled(true).hit((60, 40), 4));
+        assert!(
+            Shape::rect((10, 10), (110, 70), RED, 2)
+                .filled(true)
+                .hit((60, 40), 4)
+        );
+        let pen = Shape::pen(vec![(10, 10), (50, 50), (90, 10)], RED, 2);
+        assert!(pen.hit((70, 31), 4));
+        assert!(!pen.hit((50, 20), 4));
+        let arrow = Shape::arrow((10, 10), (110, 10), RED, 2);
+        assert!(arrow.hit((105, 10), 4));
+    }
+
+    #[test]
+    fn tool_settings_shape_the_next_drawing() {
+        let mut editor = editor().with_palette(vec![RED, 0xff00_ff00]);
+        assert_eq!(editor.tools().tool, Tool::Rect);
+        assert!(editor.apply(EditCommand::Tool(Tool::Ellipse)));
+        assert!(editor.apply(EditCommand::ToggleFill));
+        assert!(editor.apply(EditCommand::NextColor));
+        assert_eq!(editor.tools().color, 0xff00_ff00);
+        assert!(editor.apply(EditCommand::Wider));
+        assert_eq!(editor.tools().width, DEFAULT_WIDTH + 1);
+        draw(&mut editor, (10, 10), (60, 40));
+        assert_eq!(
+            editor.shapes()[0],
+            Shape::ellipse((10, 10), (60, 40), 0xff00_ff00, 5).filled(true)
+        );
+        // Colours wrap both ways.
+        editor.apply(EditCommand::NextColor);
+        assert_eq!(editor.tools().color, RED);
+        editor.apply(EditCommand::PrevColor);
+        assert_eq!(editor.tools().color, 0xff00_ff00);
+        // The width stays in range.
+        for _ in 0..100 {
+            editor.apply(EditCommand::Narrower);
+        }
+        assert_eq!(editor.tools().width, MIN_WIDTH);
+        for _ in 0..100 {
+            editor.apply(EditCommand::Wider);
+        }
+        assert_eq!(editor.tools().width, MAX_WIDTH);
+        assert!(!editor.apply(EditCommand::Wider));
+        // Cycling goes to the next preset up, then round.
+        editor.apply(EditCommand::CycleWidth);
+        assert_eq!(editor.tools().width, WIDTHS[0]);
+        editor.apply(EditCommand::CycleWidth);
+        assert_eq!(editor.tools().width, WIDTHS[1]);
+        // Settings leave the shapes alone.
+        assert_eq!(editor.shapes()[0].width, 5);
+    }
+
+    #[test]
+    fn the_palette_starts_with_the_theme_accent() {
+        let colors = crate::appearance::ColorSet::built_in();
+        let palette = palette(&colors);
+        let (r, g, b, _) = colors.accent;
+        assert_eq!(palette[0], u32::from_be_bytes([255, r, g, b]));
+        assert!(palette.contains(&DEFAULT_COLOR));
+        for (i, c) in palette.iter().enumerate() {
+            assert_eq!(c >> 24, 0xff);
+            assert!(!palette[i + 1..].contains(c), "{c:#x} twice");
+        }
+        let editor = Editor::new((10, 10), 1).with_palette(palette.clone());
+        assert_eq!(editor.tools().color, palette[0]);
+        // No palette leaves the default.
+        let editor = Editor::new((10, 10), 1).with_palette(Vec::new());
+        assert_eq!(editor.tools().color, DEFAULT_COLOR);
     }
 }
