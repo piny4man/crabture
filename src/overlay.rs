@@ -871,6 +871,9 @@ struct OutputOverlay {
     toolbar_cache: Option<ToolbarCache>,
     /// Bumped whenever the toolbar is re-rasterized.
     toolbar_generation: u64,
+    /// Where the toolbar was last drawn: it stays there until a selection
+    /// reaches it.
+    toolbar_dock: render::Dock,
     /// Persistent frame buffers, reused while the size stays the same.
     buffers: Vec<FrameBuffer>,
     /// The last committed frame, for surface damage.
@@ -1055,6 +1058,7 @@ impl OverlayState {
             frame_cursor: self.frame_cursor,
             toolbar_cache: None,
             toolbar_generation: 0,
+            toolbar_dock: render::Dock::Bottom,
             buffers: Vec::new(),
             committed: None,
             output_origin,
@@ -1521,7 +1525,13 @@ impl OutputOverlay {
         } else {
             render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance)
         };
-        render::dock(row, lw, lh, self.logical_selection(preferences))
+        render::dock(
+            row,
+            lw,
+            lh,
+            self.logical_selection(preferences),
+            self.toolbar_dock,
+        )
     }
 
     /// The selection as drawn in Area mode, in logical surface pixels.
@@ -2126,6 +2136,7 @@ impl OutputOverlay {
         // Laying out is cheap next to rasterizing: it says where the toolbar
         // goes, which a selection moving under it changes.
         let (layout, dock) = self.docked_toolbar(preferences, appearance, editing.toolbar);
+        self.toolbar_dock = dock;
         let cache_hit = self.toolbar_cache.as_ref().is_some_and(|c| {
             c.prefs == preferences
                 && c.colors == colors

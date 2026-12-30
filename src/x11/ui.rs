@@ -66,6 +66,9 @@ struct Panel {
     hovered_button: Option<usize>,
     highlighted_window: Option<WindowRect>,
     window_target: Option<(u32, u32)>,
+    /// Where the toolbar was last drawn: it stays there until a selection
+    /// reaches it.
+    dock: render::Dock,
 }
 
 impl Panel {
@@ -184,6 +187,7 @@ impl<'a> Ui<'a> {
                 hovered_button: None,
                 highlighted_window: None,
                 window_target: None,
+                dock: render::Dock::Bottom,
             })
             .collect();
         let frame_cursor = matches!(purpose, Purpose::Hud(p) if p.cursor);
@@ -341,7 +345,7 @@ impl<'a> Ui<'a> {
                 let s = self.scale as f32;
                 (x as f32 / s, y as f32 / s, rw as f32 / s, rh as f32 / s)
             });
-        render::dock(row, w, h, avoid)
+        render::dock(row, w, h, avoid, panel.dock)
     }
 
     pub fn pointer_moved(&mut self, root: (i32, i32)) {
@@ -998,6 +1002,7 @@ impl<'a> Ui<'a> {
         let tools = self.editor.as_ref().map(|(_, e)| e.tools());
         let (layout, dock) = self.docked_layout(self.active, preferences);
         let key = (preferences, panel.size, hovered, tools, dock);
+        self.panels[self.active].dock = dock;
         if self.toolbar.as_ref().is_none_or(|t| t.key != key) {
             self.toolbar_generation += 1;
             let generation = self.toolbar_generation;
@@ -1347,7 +1352,13 @@ mod tests {
         let bottom = ui.scene(0).toolbar.expect("a toolbar").oy;
         drag(&mut ui, (300, 500), (700, 780));
         let row = render::toolbar_layout(1000, 800, preferences, false, &Appearance::bundled());
-        let (layout, at) = render::dock(row, 1000, 800, Some((300.0, 500.0, 400.0, 280.0)));
+        let (layout, at) = render::dock(
+            row,
+            1000,
+            800,
+            Some((300.0, 500.0, 400.0, 280.0)),
+            render::Dock::Bottom,
+        );
         assert_eq!(at, render::Dock::Top);
         let toolbar = ui.scene(0).toolbar.expect("a toolbar");
         assert!(toolbar.oy < bottom, "the toolbar stayed at the bottom");
@@ -1359,6 +1370,21 @@ mod tests {
         let (x, y, w, h) = window.rect;
         ui.button_pressed(LEFT_BUTTON, ((x + w / 2.0) as i32, (y + h / 2.0) as i32));
         assert_eq!(ui.preferences().map(|p| p.mode), Some(CaptureMode::Window));
+    }
+
+    #[test]
+    fn the_toolbar_stays_at_the_top_until_a_selection_reaches_it() {
+        let mut ui = ui_area();
+        let bottom = ui.scene(0).toolbar.expect("a toolbar").oy;
+        drag(&mut ui, (300, 500), (700, 780));
+        let top = ui.scene(0).toolbar.expect("a toolbar").oy;
+        assert!(top < bottom, "the toolbar stayed at the bottom");
+        // A new selection clear of both: the toolbar does not jump back.
+        drag(&mut ui, (300, 250), (600, 450));
+        assert_eq!(ui.scene(0).toolbar.expect("a toolbar").oy, top);
+        // One reaching the top sends it back down.
+        drag(&mut ui, (300, 20), (600, 300));
+        assert_eq!(ui.scene(0).toolbar.expect("a toolbar").oy, bottom);
     }
 
     #[test]

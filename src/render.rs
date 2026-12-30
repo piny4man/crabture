@@ -446,46 +446,53 @@ pub enum Dock {
 /// way of: nearer than this, the selection's edge is hard to see.
 const CLEARANCE: f32 = 12.0;
 
-/// Move `layout`, a row along the bottom as the layouts build it, to the
-/// first place that keeps clear of `avoid`, a logical `(x, y, w, h)`: the
-/// bottom, the top, then a column down the right or the left edge.  With no
-/// place clear, it stays at the bottom.
+/// Move `layout`, a row along the bottom as the layouts build it, to a
+/// place that keeps clear of `avoid`, a logical `(x, y, w, h)`.  It stays
+/// `at`, where it was, while that is clear, so a selection that moves away
+/// again does not make it jump back; else it takes the first clear place of
+/// the bottom, the top, then a column down the right or the left edge.  With
+/// no place clear, it stays where it was.
 #[hotpath::measure]
 pub fn dock(
     layout: Vec<ToolButton>,
     surface_w: usize,
     surface_h: usize,
     avoid: Option<(f32, f32, f32, f32)>,
+    at: Dock,
 ) -> (Vec<ToolButton>, Dock) {
-    let Some((ax, ay, aw, ah)) = avoid else {
-        return (layout, Dock::Bottom);
-    };
     if layout.is_empty() {
         return (layout, Dock::Bottom);
     }
-    let keep_clear = (
-        ax - CLEARANCE,
-        ay - CLEARANCE,
-        aw + 2.0 * CLEARANCE,
-        ah + 2.0 * CLEARANCE,
-    );
-    let clear = |buttons: &[ToolButton]| !overlap(panel_rect(buttons), keep_clear);
-    if clear(&layout) {
-        return (layout, Dock::Bottom);
-    }
     let (w, h) = (surface_w as f32, surface_h as f32);
-    let top = row_at(&layout, EDGE_MARGIN + PANEL_PAD_Y);
-    if clear(&top) {
-        return (top, Dock::Top);
-    }
-    for side in [Dock::Right, Dock::Left] {
-        if let Some(column) = column_at(&layout, side, w, h)
-            && clear(&column)
+    let place = |dock: Dock| match dock {
+        Dock::Bottom => Some(layout.clone()),
+        Dock::Top => Some(row_at(&layout, EDGE_MARGIN + PANEL_PAD_Y)),
+        side => column_at(&layout, side, w, h),
+    };
+    let keep_clear = avoid.map(|(ax, ay, aw, ah)| {
+        (
+            ax - CLEARANCE,
+            ay - CLEARANCE,
+            aw + 2.0 * CLEARANCE,
+            ah + 2.0 * CLEARANCE,
+        )
+    });
+    let clear =
+        |buttons: &[ToolButton]| keep_clear.is_none_or(|k| !overlap(panel_rect(buttons), k));
+    let others = [Dock::Bottom, Dock::Top, Dock::Right, Dock::Left]
+        .into_iter()
+        .filter(|&d| d != at);
+    for dock in std::iter::once(at).chain(others) {
+        if let Some(buttons) = place(dock)
+            && clear(&buttons)
         {
-            return (column, side);
+            return (buttons, dock);
         }
     }
-    (layout, Dock::Bottom)
+    match place(at) {
+        Some(buttons) => (buttons, at),
+        None => (layout, Dock::Bottom),
+    }
 }
 
 /// The row `layout` moved up or down so its buttons start at `btn_y`.
@@ -1451,7 +1458,42 @@ mod tests {
 
     fn docked(avoid: Option<(f32, f32, f32, f32)>) -> (Vec<ToolButton>, Dock) {
         let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
-        dock(row, 1920, 1080, avoid)
+        dock(row, 1920, 1080, avoid, Dock::Bottom)
+    }
+
+    /// The toolbar docked from `at`, as `(where, panel)`.
+    fn docked_from(at: Dock, avoid: Option<(f32, f32, f32, f32)>) -> (Dock, (f32, f32, f32, f32)) {
+        let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        let (layout, at) = dock(row, 1920, 1080, avoid, at);
+        (at, panel_rect(&layout))
+    }
+
+    #[test]
+    fn a_moved_toolbar_stays_put_once_the_selection_clears_it() {
+        // Clear of the bottom again, but the top is clear too: no jump back.
+        let (at, panel) = docked_from(Dock::Top, Some((200.0, 300.0, 600.0, 300.0)));
+        assert_eq!(at, Dock::Top);
+        assert_eq!(panel.1, EDGE_MARGIN);
+        let (at, _) = docked_from(Dock::Top, None);
+        assert_eq!(at, Dock::Top);
+        let (at, panel) = docked_from(Dock::Right, Some((200.0, 300.0, 600.0, 300.0)));
+        assert_eq!(at, Dock::Right);
+        assert!(panel.0 > 1920.0 / 2.0);
+        let (at, _) = docked_from(Dock::Left, None);
+        assert_eq!(at, Dock::Left);
+    }
+
+    #[test]
+    fn a_moved_toolbar_moves_again_when_a_selection_reaches_it() {
+        // At the top, a selection up there sends it back to the bottom.
+        let (at, _) = docked_from(Dock::Top, Some((700.0, 40.0, 400.0, 300.0)));
+        assert_eq!(at, Dock::Bottom);
+        // On the right, a tall selection there sends it to the left.
+        let (at, _) = docked_from(Dock::Right, Some((900.0, 0.0, 1020.0, 1080.0)));
+        assert_eq!(at, Dock::Left);
+        // With nowhere clear it stays where it is rather than jump.
+        let (at, _) = docked_from(Dock::Top, Some((0.0, 0.0, 1920.0, 1080.0)));
+        assert_eq!(at, Dock::Top);
     }
 
     #[test]
@@ -1523,7 +1565,13 @@ mod tests {
     #[test]
     fn a_column_too_tall_for_the_output_is_not_used() {
         let row = toolbar_layout(1920, 300, prefs(), false, &appearance());
-        let (_, at) = dock(row, 1920, 300, Some((300.0, 0.0, 900.0, 300.0)));
+        let (_, at) = dock(
+            row,
+            1920,
+            300,
+            Some((300.0, 0.0, 900.0, 300.0)),
+            Dock::Bottom,
+        );
         assert_eq!(at, Dock::Bottom);
     }
 
