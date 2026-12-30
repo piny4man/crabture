@@ -308,11 +308,100 @@ pub fn damage_with(old: Option<&Scene>, new: &Scene, editor: Option<&Editor>) ->
             unique.push(rect);
         }
     }
+    let unique = coalesce(unique, MAX_DAMAGE_RECTS);
     let area: usize = unique.iter().map(Rect::area).sum();
-    if unique.len() > MAX_DAMAGE_RECTS || area as f64 > screen.area() as f64 * MAX_DAMAGE_SHARE {
+    if area as f64 > screen.area() as f64 * MAX_DAMAGE_SHARE {
         return vec![screen];
     }
     unique
+}
+
+/// Rects merged into at most `max` that cover every one of `rects`: in
+/// Z-order, so neighbours on screen are mostly neighbours in the list, the
+/// adjacent pair whose union adds the fewest pixels merges first.
+fn coalesce(mut rects: Vec<Rect>, max: usize) -> Vec<Rect> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let max = max.max(1);
+    if rects.len() <= max {
+        return rects;
+    }
+    rects.sort_by_key(|r| z_order((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2));
+    let union = |a: &Rect, b: &Rect| {
+        Rect::new(
+            a.x0.min(b.x0),
+            a.y0.min(b.y0),
+            a.x1.max(b.x1),
+            a.y1.max(b.y1),
+        )
+    };
+    let cost = |a: &Rect, b: &Rect| union(a, b).area() as i64 - a.area() as i64 - b.area() as i64;
+    let n = rects.len();
+    // A list of the rects still standing, each with how often it grew, so
+    // a pair queued before either side grew is skipped when it comes up.
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    let mut grown = vec![0u32; n];
+    let mut alive = vec![true; n];
+    let mut heap: BinaryHeap<_> = (0..n - 1)
+        .map(|i| Reverse((cost(&rects[i], &rects[i + 1]), i, 0u32, i + 1, 0u32)))
+        .collect();
+    let mut left = n;
+    while left > max {
+        let Some(Reverse((_, i, gi, j, gj))) = heap.pop() else {
+            break;
+        };
+        if !alive[i] || !alive[j] || grown[i] != gi || grown[j] != gj {
+            continue;
+        }
+        rects[i] = union(&rects[i], &rects[j]);
+        grown[i] += 1;
+        alive[j] = false;
+        next[i] = next[j];
+        if next[j] < n {
+            prev[next[j]] = i;
+        }
+        left -= 1;
+        let p = prev[i];
+        if p < n {
+            heap.push(Reverse((
+                cost(&rects[p], &rects[i]),
+                p,
+                grown[p],
+                i,
+                grown[i],
+            )));
+        }
+        let q = next[i];
+        if q < n {
+            heap.push(Reverse((
+                cost(&rects[i], &rects[q]),
+                i,
+                grown[i],
+                q,
+                grown[q],
+            )));
+        }
+    }
+    rects
+        .into_iter()
+        .zip(alive)
+        .filter_map(|(r, a)| a.then_some(r))
+        .collect()
+}
+
+/// The Z-order (Morton) index of a point, at 16 px: close points get close
+/// indices.
+fn z_order(x: usize, y: usize) -> u64 {
+    let spread = |v: usize| {
+        let mut v = (v as u64 >> 4) & 0xffff;
+        v = (v | (v << 8)) & 0x00ff_00ff;
+        v = (v | (v << 4)) & 0x0f0f_0f0f;
+        v = (v | (v << 2)) & 0x3333_3333;
+        (v | (v << 1)) & 0x5555_5555
+    };
+    spread(x) | (spread(y) << 1)
 }
 
 /// Where an outline can look different between two frames.  For the same
@@ -450,6 +539,34 @@ mod tests {
     const H: usize = 160;
     const TINT: u32 = 0x8000_0000;
     const BORDER: u32 = 0xff0a_84ff;
+
+    #[test]
+    fn many_small_rects_merge_into_few_near_ones() {
+        // Two rings of strips, as a growing ellipse damages over a few
+        // motions between frames.
+        let (w, h) = (3840usize, 2160usize);
+        let mut rects = Vec::new();
+        for r in [900.0f32, 906.0, 912.0] {
+            for i in 0..120 {
+                let t = i as f32 / 120.0 * std::f32::consts::TAU;
+                let (x, y) = (1920.0 + r * t.cos(), 1080.0 + 0.9 * r * t.sin());
+                let (x, y) = (x as usize, y as usize);
+                rects.push(Rect::new(x - 20, y - 20, x + 20, y + 20));
+            }
+        }
+        let merged = coalesce(rects.clone(), MAX_DAMAGE_RECTS);
+        assert!(merged.len() <= MAX_DAMAGE_RECTS, "{} rects", merged.len());
+        for r in &rects {
+            assert!(
+                merged
+                    .iter()
+                    .any(|m| m.x0 <= r.x0 && m.y0 <= r.y0 && m.x1 >= r.x1 && m.y1 >= r.y1),
+                "{r:?} uncovered"
+            );
+        }
+        let area: usize = merged.iter().map(Rect::area).sum();
+        assert!(area < w * h / 4, "{area} of {}", w * h);
+    }
 
     fn base() -> Scene {
         Scene {

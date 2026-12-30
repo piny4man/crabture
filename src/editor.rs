@@ -55,6 +55,11 @@ const FRAME_PX: usize = 2;
 /// long diagonal stroke repaints a chain of small boxes, not its whole box.
 const CHUNK: i32 = 24;
 
+/// The most damage boxes one shape's stroke is split into: the overlay
+/// repaints the whole screen past a few dozen boxes a frame, and a moved or
+/// resized shape damages both where it was and where it is.
+const MAX_DAMAGE_PIECES: usize = 32;
+
 /// What a press in the editor draws.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tool {
@@ -199,11 +204,26 @@ fn extent_of(points: &[(i32, i32)]) -> (i32, i32, i32, i32) {
 
 /// Boxes, each `m` past what it holds, that cover a stroke through
 /// `points` whose paint stays within `m` of its line: a chain of boxes no
-/// side of which is much over [`CHUNK`].
+/// side of which is much over [`CHUNK`], or over what keeps the chain to
+/// [`MAX_DAMAGE_PIECES`] boxes on a long stroke.
 fn polyline_damage(points: &[(i32, i32)], m: i32) -> Vec<Rect> {
     let Some(&first) = points.first() else {
         return Vec::new();
     };
+    // A box closes once a step would take it past `chunk`, so it holds
+    // at least half a chunk of the stroke: twice the length over the
+    // pieces keeps their count within the limit.
+    let length: u64 = points
+        .windows(2)
+        .map(|s| {
+            u64::from(
+                (s[1].0 - s[0].0)
+                    .unsigned_abs()
+                    .max((s[1].1 - s[0].1).unsigned_abs()),
+            )
+        })
+        .sum();
+    let chunk = (CHUNK as u64).max((2 * length).div_ceil(MAX_DAMAGE_PIECES as u64 - 1)) as i32;
     let grown =
         |(x0, y0, x1, y1): (i32, i32, i32, i32)| rect_of((x0 - m, x1 + m), (y0 - m, y1 + m));
     let mut rects = Vec::new();
@@ -211,7 +231,7 @@ fn polyline_damage(points: &[(i32, i32)], m: i32) -> Vec<Rect> {
     let mut last = first;
     for &p in &points[1..] {
         // Pieces no longer than CHUNK, so each fits in a box.
-        let steps = ((p.0 - last.0).abs().max((p.1 - last.1).abs()) + CHUNK - 1) / CHUNK;
+        let steps = ((p.0 - last.0).abs().max((p.1 - last.1).abs()) + chunk - 1) / chunk;
         let from = last;
         for i in 1..=steps.max(1) {
             let q = (
@@ -224,7 +244,7 @@ fn polyline_damage(points: &[(i32, i32)], m: i32) -> Vec<Rect> {
                 ext.2.max(q.0),
                 ext.3.max(q.1),
             );
-            if wider.2 - wider.0 > CHUNK || wider.3 - wider.1 > CHUNK {
+            if wider.2 - wider.0 > chunk || wider.3 - wider.1 > chunk {
                 rects.push(grown(ext));
                 ext = ordered(last, q);
             } else {
@@ -1923,6 +1943,39 @@ mod tests {
                 assert!(inside(&damage, (x, y)), "{:?}: ({x}, {y})", shape.kind);
             }
         }
+    }
+
+    #[test]
+    fn big_shapes_damage_a_bounded_number_of_strips() {
+        // A frame that damages more than the overlay's limit repaints the
+        // whole screen, so a big shape's damage must stay a few strips.
+        let (w, h) = (2000, 1500);
+        let zigzag: Vec<(i32, i32)> = (0..200)
+            .map(|i| (i * 10, if i % 2 == 0 { 20 } else { 1480 }))
+            .collect();
+        let shapes = [
+            Shape::ellipse((10, 10), (1990, 1490), RED, 4),
+            Shape::ellipse((300, 400), (1300, 1000), RED, 4),
+            Shape::line((0, 0), (2000, 1500), RED, 4),
+            Shape::arrow((1990, 1490), (5, 5), RED, 6),
+            Shape::pen(zigzag.clone(), RED, 4),
+            Shape::marker(zigzag, RED, 8),
+        ];
+        for shape in shapes {
+            let damage = shape.damage();
+            assert!(
+                damage.len() <= MAX_DAMAGE_PIECES + 1,
+                "{:?}: {} rects",
+                shape.kind,
+                damage.len()
+            );
+            for (x, y, _) in painted(std::slice::from_ref(&shape), w, h) {
+                assert!(inside(&damage, (x, y)), "{:?}: ({x}, {y})", shape.kind);
+            }
+        }
+        let mid = Shape::ellipse((300, 400), (1300, 1000), RED, 4);
+        let area: usize = mid.damage().iter().map(Rect::area).sum();
+        assert!(area < (w * h / 8) as usize, "{area}");
     }
 
     #[test]
