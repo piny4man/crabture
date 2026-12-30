@@ -1362,7 +1362,6 @@ mod tests {
         assert_eq!(at, render::Dock::Top);
         let toolbar = ui.scene(0).toolbar.expect("a toolbar");
         assert!(toolbar.oy < bottom, "the toolbar stayed at the bottom");
-        // The row overflows this narrow monitor; its first buttons are on it.
         let window = layout
             .iter()
             .find(|b| b.command == SessionCommand::SetMode(CaptureMode::Window))
