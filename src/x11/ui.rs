@@ -66,6 +66,9 @@ struct Panel {
     hovered_button: Option<usize>,
     highlighted_window: Option<WindowRect>,
     window_target: Option<(u32, u32)>,
+    /// Where the toolbar was last drawn: it stays there until a selection
+    /// reaches it.
+    dock: render::Dock,
 }
 
 impl Panel {
@@ -106,6 +109,7 @@ struct Toolbar {
         (u32, u32),
         Option<usize>,
         Option<editor::Tools>,
+        render::Dock,
     ),
     pixmap: Pixmap,
     sprite: Sprite,
@@ -183,6 +187,7 @@ impl<'a> Ui<'a> {
                 hovered_button: None,
                 highlighted_window: None,
                 window_target: None,
+                dock: render::Dock::Bottom,
             })
             .collect();
         let frame_cursor = matches!(purpose, Purpose::Hud(p) if p.cursor);
@@ -312,22 +317,35 @@ impl<'a> Ui<'a> {
     }
 
     fn layout(&self, idx: usize, preferences: GraphicalPreferences) -> Vec<render::ToolButton> {
-        let (w, h) = self.panels[idx].size;
-        if let Some((_, editor)) = &self.editor {
-            return render::editor_toolbar_layout(
-                w as usize / self.scale,
-                h as usize / self.scale,
-                &self.appearance,
-                editor.tools(),
-            );
-        }
-        render::toolbar_layout(
-            w as usize / self.scale,
-            h as usize / self.scale,
-            preferences,
-            self.frame_cursor,
-            &self.appearance,
-        )
+        self.docked_layout(idx, preferences).0
+    }
+
+    /// The toolbar on monitor `idx`, moved out of the way of its selection,
+    /// and where it went.
+    fn docked_layout(
+        &self,
+        idx: usize,
+        preferences: GraphicalPreferences,
+    ) -> (Vec<render::ToolButton>, render::Dock) {
+        let panel = &self.panels[idx];
+        let (w, h) = (
+            panel.size.0 as usize / self.scale,
+            panel.size.1 as usize / self.scale,
+        );
+        let row = if let Some((_, editor)) = &self.editor {
+            render::editor_toolbar_layout(w, h, &self.appearance, editor.tools())
+        } else {
+            render::toolbar_layout(w, h, preferences, self.frame_cursor, &self.appearance)
+        };
+        // The selection is in physical pixels; the toolbar in logical ones.
+        let avoid = (preferences.mode == CaptureMode::Area)
+            .then(|| drawn_selection_rect(panel.start, panel.current, panel.selection))
+            .flatten()
+            .map(|(x, y, rw, rh)| {
+                let s = self.scale as f32;
+                (x as f32 / s, y as f32 / s, rw as f32 / s, rh as f32 / s)
+            });
+        render::dock(row, w, h, avoid, panel.dock)
     }
 
     pub fn pointer_moved(&mut self, root: (i32, i32)) {
@@ -982,9 +1000,10 @@ impl<'a> Ui<'a> {
         let panel = &self.panels[self.active];
         let hovered = panel.hovered_button;
         let tools = self.editor.as_ref().map(|(_, e)| e.tools());
-        let key = (preferences, panel.size, hovered, tools);
+        let (layout, dock) = self.docked_layout(self.active, preferences);
+        let key = (preferences, panel.size, hovered, tools, dock);
+        self.panels[self.active].dock = dock;
         if self.toolbar.as_ref().is_none_or(|t| t.key != key) {
-            let layout = self.layout(self.active, preferences);
             self.toolbar_generation += 1;
             let generation = self.toolbar_generation;
             self.toolbar =
@@ -1324,6 +1343,48 @@ mod tests {
         ui.pointer_moved((1500, 100));
         assert_eq!(ui.scene(0).toolbar, None);
         assert!(ui.scene(1).toolbar.is_some());
+    }
+
+    #[test]
+    fn the_toolbar_moves_to_the_top_out_of_the_way_of_a_low_selection() {
+        let preferences = prefs(CaptureMode::Area);
+        let mut ui = ui_area();
+        let bottom = ui.scene(0).toolbar.expect("a toolbar").oy;
+        drag(&mut ui, (300, 500), (700, 780));
+        let row = render::toolbar_layout(1000, 800, preferences, false, &Appearance::bundled());
+        let (layout, at) = render::dock(
+            row,
+            1000,
+            800,
+            Some((300.0, 500.0, 400.0, 280.0)),
+            render::Dock::Bottom,
+        );
+        assert_eq!(at, render::Dock::Top);
+        let toolbar = ui.scene(0).toolbar.expect("a toolbar");
+        assert!(toolbar.oy < bottom, "the toolbar stayed at the bottom");
+        // The row overflows this narrow monitor; its first buttons are on it.
+        let window = layout
+            .iter()
+            .find(|b| b.command == SessionCommand::SetMode(CaptureMode::Window))
+            .expect("a window mode button");
+        let (x, y, w, h) = window.rect;
+        ui.button_pressed(LEFT_BUTTON, ((x + w / 2.0) as i32, (y + h / 2.0) as i32));
+        assert_eq!(ui.preferences().map(|p| p.mode), Some(CaptureMode::Window));
+    }
+
+    #[test]
+    fn the_toolbar_stays_at_the_top_until_a_selection_reaches_it() {
+        let mut ui = ui_area();
+        let bottom = ui.scene(0).toolbar.expect("a toolbar").oy;
+        drag(&mut ui, (300, 500), (700, 780));
+        let top = ui.scene(0).toolbar.expect("a toolbar").oy;
+        assert!(top < bottom, "the toolbar stayed at the bottom");
+        // A new selection clear of both: the toolbar does not jump back.
+        drag(&mut ui, (300, 250), (600, 450));
+        assert_eq!(ui.scene(0).toolbar.expect("a toolbar").oy, top);
+        // One reaching the top sends it back down.
+        drag(&mut ui, (300, 20), (600, 300));
+        assert_eq!(ui.scene(0).toolbar.expect("a toolbar").oy, bottom);
     }
 
     #[test]

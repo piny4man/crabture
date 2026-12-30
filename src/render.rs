@@ -25,7 +25,8 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transf
 const BTN_H: f32 = 38.0;
 const PANEL_PAD_X: f32 = 8.0;
 const PANEL_PAD_Y: f32 = 7.0;
-const MARGIN_BOTTOM: f32 = 28.0;
+/// The room between the toolbar and the edge of the output it docks to.
+const EDGE_MARGIN: f32 = 28.0;
 const BTN_GAP: f32 = 5.0;
 const GROUP_GAP: f32 = 16.0;
 const BTN_PAD_X: f32 = 12.0;
@@ -406,7 +407,7 @@ fn place(specs: Vec<Spec>, surface_w: usize, surface_h: usize) -> Vec<ToolButton
         + specs.windows(2).map(|p| gap(p[0].2, p[1].2)).sum::<f32>();
 
     let start_x = ((surface_w as f32 - total) / 2.0).max(PANEL_PAD_X + 2.0);
-    let panel_bottom = surface_h as f32 - MARGIN_BOTTOM;
+    let panel_bottom = surface_h as f32 - EDGE_MARGIN;
     let btn_y = panel_bottom - PANEL_H + PANEL_PAD_Y;
 
     let groups: Vec<u8> = specs.iter().map(|s| s.2).collect();
@@ -425,6 +426,144 @@ fn place(specs: Vec<Spec>, surface_w: usize, surface_h: usize) -> Vec<ToolButton
         }
     }
     buttons
+}
+
+/// Where the toolbar sits on its output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dock {
+    /// A row along the bottom: the toolbar's own place.
+    #[default]
+    Bottom,
+    /// A row along the top.
+    Top,
+    /// A column down the right edge.
+    Right,
+    /// A column down the left edge.
+    Left,
+}
+
+/// The room kept between the toolbar and the selection it gets out of the
+/// way of: nearer than this, the selection's edge is hard to see.
+const CLEARANCE: f32 = 12.0;
+
+/// Move `layout`, a row along the bottom as the layouts build it, to a
+/// place that keeps clear of `avoid`, a logical `(x, y, w, h)`.  It stays
+/// `at`, where it was, while that is clear, so a selection that moves away
+/// again does not make it jump back; else it takes the first clear place of
+/// the bottom, the top, then a column down the right or the left edge.  With
+/// no place clear, it stays where it was.
+#[hotpath::measure]
+pub fn dock(
+    layout: Vec<ToolButton>,
+    surface_w: usize,
+    surface_h: usize,
+    avoid: Option<(f32, f32, f32, f32)>,
+    at: Dock,
+) -> (Vec<ToolButton>, Dock) {
+    if layout.is_empty() {
+        return (layout, Dock::Bottom);
+    }
+    let (w, h) = (surface_w as f32, surface_h as f32);
+    let place = |dock: Dock| match dock {
+        Dock::Bottom => Some(layout.clone()),
+        Dock::Top => Some(row_at(&layout, EDGE_MARGIN + PANEL_PAD_Y)),
+        side => column_at(&layout, side, w, h),
+    };
+    let keep_clear = avoid.map(|(ax, ay, aw, ah)| {
+        (
+            ax - CLEARANCE,
+            ay - CLEARANCE,
+            aw + 2.0 * CLEARANCE,
+            ah + 2.0 * CLEARANCE,
+        )
+    });
+    let clear =
+        |buttons: &[ToolButton]| keep_clear.is_none_or(|k| !overlap(panel_rect(buttons), k));
+    let others = [Dock::Bottom, Dock::Top, Dock::Right, Dock::Left]
+        .into_iter()
+        .filter(|&d| d != at);
+    for dock in std::iter::once(at).chain(others) {
+        if let Some(buttons) = place(dock)
+            && clear(&buttons)
+        {
+            return (buttons, dock);
+        }
+    }
+    match place(at) {
+        Some(buttons) => (buttons, at),
+        None => (layout, Dock::Bottom),
+    }
+}
+
+/// The row `layout` moved up or down so its buttons start at `btn_y`.
+fn row_at(layout: &[ToolButton], btn_y: f32) -> Vec<ToolButton> {
+    layout
+        .iter()
+        .map(|b| ToolButton {
+            rect: (b.rect.0, btn_y, b.rect.2, b.rect.3),
+            ..b.clone()
+        })
+        .collect()
+}
+
+/// `layout` stacked into one column on the `side` edge, centred down it,
+/// every button as wide as the widest.  `None` when it is too tall to fit.
+fn column_at(
+    layout: &[ToolButton],
+    side: Dock,
+    surface_w: f32,
+    surface_h: f32,
+) -> Option<Vec<ToolButton>> {
+    let gap = |a: u8, b: u8| if a == b { BTN_GAP } else { GROUP_GAP };
+    let width = layout.iter().map(|b| b.rect.2).fold(0.0, f32::max);
+    let total = layout.iter().map(|b| b.rect.3).sum::<f32>()
+        + layout
+            .windows(2)
+            .map(|p| gap(p[0].group, p[1].group))
+            .sum::<f32>();
+    let top = (surface_h - total) / 2.0;
+    if top < PANEL_PAD_Y || total + 2.0 * PANEL_PAD_Y > surface_h {
+        return None;
+    }
+    let x = match side {
+        Dock::Left => EDGE_MARGIN + PANEL_PAD_X,
+        _ => surface_w - EDGE_MARGIN - PANEL_PAD_X - width,
+    };
+    let mut y = top;
+    let mut column = Vec::with_capacity(layout.len());
+    for (i, b) in layout.iter().enumerate() {
+        column.push(ToolButton {
+            rect: (x, y, width, b.rect.3),
+            ..b.clone()
+        });
+        y += b.rect.3;
+        if let Some(next) = layout.get(i + 1) {
+            y += gap(b.group, next.group);
+        }
+    }
+    Some(column)
+}
+
+/// The panel drawn around `layout`, in logical `(x, y, w, h)`: the bounds of
+/// its buttons plus the panel's padding.
+fn panel_rect(layout: &[ToolButton]) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = layout.iter().fold(
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+        |(x0, y0, x1, y1), b| {
+            let (x, y, w, h) = b.rect;
+            (x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h))
+        },
+    );
+    (
+        x0 - PANEL_PAD_X,
+        y0 - PANEL_PAD_Y,
+        x1 - x0 + 2.0 * PANEL_PAD_X,
+        y1 - y0 + 2.0 * PANEL_PAD_Y,
+    )
+}
+
+fn overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
 }
 
 /// Return the index of the button containing the logical point, if any.
@@ -635,13 +774,10 @@ pub fn render_toolbar(
     hovered: Option<usize>,
 ) -> Option<(Pixmap, i32, i32)> {
     let scale = scale.max(1) as f32;
-    let first = layout.first()?;
-    let last = layout.last()?;
-
-    let panel_x = first.rect.0 - PANEL_PAD_X;
-    let panel_y = first.rect.1 - PANEL_PAD_Y;
-    let panel_w = (last.rect.0 + last.rect.2) - first.rect.0 + 2.0 * PANEL_PAD_X;
-    let panel_h = PANEL_H;
+    if layout.is_empty() {
+        return None;
+    }
+    let (panel_x, panel_y, panel_w, panel_h) = panel_rect(layout);
 
     let phys_w = (panel_w * scale).ceil() as u32;
     let phys_h = (panel_h * scale).ceil() as u32;
@@ -685,21 +821,36 @@ pub fn render_toolbar(
         );
     }
 
-    // Group separators (at the midpoint of each group-boundary gap).
+    // Group separators (at the midpoint of each group-boundary gap): upright
+    // between the buttons of a row, across between those of a column.
     for pair in layout.windows(2) {
         if pair[0].group != pair[1].group {
-            let gap_mid = (pair[0].rect.0 + pair[0].rect.2 + pair[1].rect.0) / 2.0;
-            let sep_x = lx(gap_mid);
-            let top = ly(first.rect.1 + 6.0);
-            let bot = ly(first.rect.1 + BTN_H - 6.0);
-            fill_rect(
-                &mut pm,
-                sep_x,
-                top,
-                scale.max(1.0),
-                bot - top,
-                colors.separator,
-            );
+            let (a, b) = (pair[0].rect, pair[1].rect);
+            if a.1 == b.1 {
+                let sep_x = lx((a.0 + a.2 + b.0) / 2.0);
+                let top = ly(a.1 + 6.0);
+                let bot = ly(a.1 + BTN_H - 6.0);
+                fill_rect(
+                    &mut pm,
+                    sep_x,
+                    top,
+                    scale.max(1.0),
+                    bot - top,
+                    colors.separator,
+                );
+            } else {
+                let sep_y = ly((a.1 + a.3 + b.1) / 2.0);
+                let left = lx(a.0 + 6.0);
+                let right = lx(a.0 + a.2 - 6.0);
+                fill_rect(
+                    &mut pm,
+                    left,
+                    sep_y,
+                    right - left,
+                    scale.max(1.0),
+                    colors.separator,
+                );
+            }
         }
     }
 
@@ -1303,6 +1454,137 @@ mod tests {
             })
             .count();
         assert!(lit as f32 >= 12.0 * scale, "only {lit} hint pixels");
+    }
+
+    fn docked(avoid: Option<(f32, f32, f32, f32)>) -> (Vec<ToolButton>, Dock) {
+        let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        dock(row, 1920, 1080, avoid, Dock::Bottom)
+    }
+
+    /// The toolbar docked from `at`, as `(where, panel)`.
+    fn docked_from(at: Dock, avoid: Option<(f32, f32, f32, f32)>) -> (Dock, (f32, f32, f32, f32)) {
+        let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        let (layout, at) = dock(row, 1920, 1080, avoid, at);
+        (at, panel_rect(&layout))
+    }
+
+    #[test]
+    fn a_moved_toolbar_stays_put_once_the_selection_clears_it() {
+        // Clear of the bottom again, but the top is clear too: no jump back.
+        let (at, panel) = docked_from(Dock::Top, Some((200.0, 300.0, 600.0, 300.0)));
+        assert_eq!(at, Dock::Top);
+        assert_eq!(panel.1, EDGE_MARGIN);
+        let (at, _) = docked_from(Dock::Top, None);
+        assert_eq!(at, Dock::Top);
+        let (at, panel) = docked_from(Dock::Right, Some((200.0, 300.0, 600.0, 300.0)));
+        assert_eq!(at, Dock::Right);
+        assert!(panel.0 > 1920.0 / 2.0);
+        let (at, _) = docked_from(Dock::Left, None);
+        assert_eq!(at, Dock::Left);
+    }
+
+    #[test]
+    fn a_moved_toolbar_moves_again_when_a_selection_reaches_it() {
+        // At the top, a selection up there sends it back to the bottom.
+        let (at, _) = docked_from(Dock::Top, Some((700.0, 40.0, 400.0, 300.0)));
+        assert_eq!(at, Dock::Bottom);
+        // On the right, a tall selection there sends it to the left.
+        let (at, _) = docked_from(Dock::Right, Some((900.0, 0.0, 1020.0, 1080.0)));
+        assert_eq!(at, Dock::Left);
+        // With nowhere clear it stays where it is rather than jump.
+        let (at, _) = docked_from(Dock::Top, Some((0.0, 0.0, 1920.0, 1080.0)));
+        assert_eq!(at, Dock::Top);
+    }
+
+    #[test]
+    fn the_toolbar_stays_at_the_bottom_clear_of_the_selection() {
+        let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        let (layout, at) = docked(Some((200.0, 100.0, 600.0, 400.0)));
+        assert_eq!(at, Dock::Bottom);
+        let rects = |l: &[ToolButton]| l.iter().map(|b| b.rect).collect::<Vec<_>>();
+        assert_eq!(rects(&layout), rects(&row));
+        let (_, at) = docked(None);
+        assert_eq!(at, Dock::Bottom);
+    }
+
+    #[test]
+    fn a_selection_near_the_bottom_sends_the_toolbar_to_the_top() {
+        let row = toolbar_layout(1920, 1080, prefs(), false, &appearance());
+        // Ends a few pixels above the bar: too near to leave it there.
+        let bar_top = panel_rect(&row).1;
+        let avoid = (700.0, 500.0, 400.0, bar_top - 504.0);
+        let (layout, at) = docked(Some(avoid));
+        assert_eq!(at, Dock::Top);
+        let panel = panel_rect(&layout);
+        assert_eq!(panel.1, EDGE_MARGIN);
+        assert!(!overlap(panel, avoid));
+        // Still a row, in the same order, at the same x.
+        for (moved, b) in layout.iter().zip(&row) {
+            assert_eq!(moved.command, b.command);
+            assert_eq!(moved.rect.0, b.rect.0);
+        }
+    }
+
+    #[test]
+    fn a_tall_selection_sends_the_toolbar_to_a_side_column() {
+        // Top to bottom down the middle-left: neither row is clear.
+        let avoid = (300.0, 0.0, 900.0, 1080.0);
+        let (layout, at) = docked(Some(avoid));
+        assert_eq!(at, Dock::Right);
+        let panel = panel_rect(&layout);
+        assert!(!overlap(panel, avoid));
+        assert!(panel.0 + panel.2 <= 1920.0 && panel.1 >= 0.0 && panel.1 + panel.3 <= 1080.0);
+        // One column, top to bottom, every button as wide as the widest.
+        let x = layout[0].rect.0;
+        let w = layout[0].rect.2;
+        for pair in layout.windows(2) {
+            assert_eq!(pair[1].rect.0, x);
+            assert_eq!(pair[1].rect.2, w);
+            assert!(pair[1].rect.1 >= pair[0].rect.1 + pair[0].rect.3);
+        }
+        for (i, b) in layout.iter().enumerate() {
+            let (cx, cy) = (b.rect.0 + b.rect.2 / 2.0, b.rect.1 + b.rect.3 / 2.0);
+            assert_eq!(button_at(&layout, cx.into(), cy.into()), Some(i));
+        }
+    }
+
+    #[test]
+    fn a_tall_selection_on_the_right_sends_the_toolbar_left() {
+        let avoid = (900.0, 0.0, 1020.0, 1080.0);
+        let (layout, at) = docked(Some(avoid));
+        assert_eq!(at, Dock::Left);
+        assert!(!overlap(panel_rect(&layout), avoid));
+    }
+
+    #[test]
+    fn a_selection_over_everything_leaves_the_toolbar_at_the_bottom() {
+        let (_, at) = docked(Some((0.0, 0.0, 1920.0, 1080.0)));
+        assert_eq!(at, Dock::Bottom);
+    }
+
+    #[test]
+    fn a_column_too_tall_for_the_output_is_not_used() {
+        let row = toolbar_layout(1920, 300, prefs(), false, &appearance());
+        let (_, at) = dock(
+            row,
+            1920,
+            300,
+            Some((300.0, 0.0, 900.0, 300.0)),
+            Dock::Bottom,
+        );
+        assert_eq!(at, Dock::Bottom);
+    }
+
+    #[test]
+    fn a_side_column_renders_tall_and_narrow() {
+        let (layout, at) = docked(Some((300.0, 0.0, 900.0, 1080.0)));
+        assert_eq!(at, Dock::Right);
+        let (pm, ox, oy) = render_toolbar(&layout, prefs(), &appearance(), 1, None).unwrap();
+        let panel = panel_rect(&layout);
+        assert_eq!((ox, oy), (panel.0.round() as i32, panel.1.round() as i32));
+        assert_eq!(pm.width(), panel.2.ceil() as u32);
+        assert_eq!(pm.height(), panel.3.ceil() as u32);
+        assert!(pm.height() > pm.width());
     }
 
     #[test]
