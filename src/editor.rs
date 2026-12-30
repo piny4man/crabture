@@ -492,7 +492,7 @@ impl Editor {
     /// Draw the shapes and the selected shape's frame into the `width` ×
     /// `height` premultiplied ARGB `pixels`, inside `clip`, where
     /// `annotations` puts the crop.
-    #[hotpath::measure]
+    #[hotpath::measure(label = "editor_draw")]
     pub fn draw(
         &self,
         pixels: &mut [u32],
