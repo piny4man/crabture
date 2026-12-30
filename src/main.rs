@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 use xcap::{Monitor, Window};
 
 mod appearance;
+mod editor;
 mod frame;
 mod loupe;
 mod open;
@@ -1086,6 +1087,7 @@ fn selection_image(
         rect,
         surface_size,
         output_name,
+        annotations: Vec::new(),
     };
     let img = selected_area_image(snapshots, &selection)?;
     remember_last_region(&selection);
@@ -1112,6 +1114,7 @@ fn last_region_image(snapshots: &[OutputSnapshot], last: &LastRegion) -> Result<
             rect: last.rect,
             surface_size: last.surface,
             output_name: Some(last.output.clone()),
+            annotations: Vec::new(),
         },
     )
 }
@@ -1160,7 +1163,11 @@ fn selected_area_image(
         (screenshot.width(), screenshot.height()),
     );
 
-    Ok(image::imageops::crop_imm(screenshot, crop.x, crop.y, crop.w, crop.h).to_image())
+    let mut img = image::imageops::crop_imm(screenshot, crop.x, crop.y, crop.w, crop.h).to_image();
+    // The shapes are in the selection's pixels; the crop may be denser.
+    let scale = (crop.w as f32 / sw as f32, crop.h as f32 / sh as f32);
+    editor::export_annotated(&mut img, &selection.annotations, scale);
+    Ok(img)
 }
 
 #[hotpath::measure]
@@ -2083,6 +2090,25 @@ mod tests {
             },
             image,
         }
+    }
+
+    #[test]
+    fn the_area_capture_carries_its_annotations() {
+        // A 2× output: the 30×10 area is 60×20 pixels in the frozen frame.
+        let black = image::RgbaImage::from_pixel(200, 100, image::Rgba([0, 0, 0, 255]));
+        let snapshots = [snapshot("DP-1", 0, 0, black)];
+        let blue = 0xff00_00ff;
+        let selection = AreaSelection {
+            rect: (10, 10, 30, 10),
+            surface_size: (100, 50),
+            output_name: Some("DP-1".to_string()),
+            annotations: vec![editor::Shape::rect((2, 2), (20, 8), blue, 2)],
+        };
+        let img = selected_area_image(&snapshots, &selection).unwrap();
+        assert_eq!(img.dimensions(), (60, 20));
+        assert_eq!(img.get_pixel(4, 10).0, [0, 0, 255, 255], "left edge");
+        assert_eq!(img.get_pixel(40, 10).0, [0, 0, 255, 255], "right edge");
+        assert_eq!(img.get_pixel(20, 10).0, [0, 0, 0, 255], "inside");
     }
 
     fn frozen(output: &str) -> FrozenFrame {
@@ -3108,6 +3134,7 @@ mod tests {
                     rect: (1, 1, 2, 2),
                     surface_size: (10, 10),
                     output_name: None,
+                    annotations: Vec::new(),
                 },
                 GraphicalPreferences::default()
             )

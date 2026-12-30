@@ -7,6 +7,7 @@
 //! buffer showing an older scene is brought up to date without refilling the
 //! whole (up to 2880×1800) canvas on every pointer motion.
 
+use crate::editor::{self, Editor};
 use crate::render;
 use tiny_skia::Pixmap;
 
@@ -212,6 +213,16 @@ impl Sprite {
     }
 }
 
+/// Where the annotation editor's crop sits on screen: `rect` in buffer
+/// pixels shows the `crop` pixels its shapes are in.  `revision` is the
+/// editor's, so two frames that show different shapes never compare equal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Annotations {
+    pub rect: Rect,
+    pub crop: (u32, u32),
+    pub revision: u64,
+}
+
 /// Everything one overlay frame draws, in physical pixels, in paint order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Scene {
@@ -228,11 +239,19 @@ pub struct Scene {
     pub toolbar: Option<Sprite>,
     /// The magnifier loupe, drawn over everything else.
     pub loupe: Option<Sprite>,
+    /// The annotation editor's shapes, over the selection and under the
+    /// label, the toolbar and the loupe.
+    pub annotations: Option<Annotations>,
 }
 
 impl Scene {
     pub fn screen(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
+    }
+
+    /// The color the selected shape's frame is drawn in: the selection's.
+    fn accent(&self) -> u32 {
+        self.selection.map_or(0xff0a_84ff, |s| s.border)
     }
 }
 
@@ -244,8 +263,15 @@ const MAX_DAMAGE_SHARE: f64 = 0.5;
 /// The rectangles where a buffer showing `old` (or nothing) must be repainted
 /// to show `new`.  Empty when the two frames look the same; the whole screen
 /// when there is no previous frame or the background changed.
-#[hotpath::measure]
+#[cfg(test)]
 pub fn damage(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
+    damage_with(old, new, None)
+}
+
+/// [`damage`], with the annotation `editor` the scenes show: a change of its
+/// shapes damages only the pixels those shapes touched.
+#[hotpath::measure]
+pub fn damage_with(old: Option<&Scene>, new: &Scene, editor: Option<&Editor>) -> Vec<Rect> {
     let screen = new.screen();
     let Some(old) = old else {
         return vec![screen];
@@ -274,6 +300,7 @@ pub fn damage(old: Option<&Scene>, new: &Scene) -> Vec<Rect> {
         rects.extend(old.loupe.map(|s| s.bounds(w, h)));
         rects.extend(new.loupe.map(|s| s.bounds(w, h)));
     }
+    annotation_damage(old.annotations, new.annotations, editor, &mut rects);
 
     let mut unique: Vec<Rect> = Vec::with_capacity(rects.len());
     for rect in rects.into_iter().map(|r| r.intersect(&screen)) {
@@ -310,6 +337,30 @@ fn outline_damage(old: Option<Outline>, new: Option<Outline>, rects: &mut Vec<Re
     }
 }
 
+/// Where the annotations can look different between two frames: the
+/// pixels the editor's changes since the old frame touched, when it still
+/// knows them and the crop stayed put; else both crops whole.
+fn annotation_damage(
+    old: Option<Annotations>,
+    new: Option<Annotations>,
+    editor: Option<&Editor>,
+    rects: &mut Vec<Rect>,
+) {
+    if old == new {
+        return;
+    }
+    if let (Some(a), Some(b), Some(editor)) = (old, new, editor)
+        && a.rect == b.rect
+        && a.crop == b.crop
+        && let Some(changed) = editor.damage_since(a.revision)
+    {
+        rects.extend(changed.into_iter().map(|r| editor::to_buffer(r, &b)));
+        return;
+    }
+    rects.extend(old.map(|a| a.rect));
+    rects.extend(new.map(|a| a.rect));
+}
+
 /// Where the guides can look different between two frames: a line that
 /// moved is repainted where it was and where it is, one that stayed put in
 /// the same style not at all.  Each line is one pixel row or column.
@@ -343,6 +394,7 @@ pub fn paint(
     toolbar: Option<&Pixmap>,
     label: Option<&Pixmap>,
     loupe: Option<&Pixmap>,
+    editor: Option<&Editor>,
     clip: Rect,
 ) {
     let (w, h) = (scene.width, scene.height);
@@ -366,6 +418,9 @@ pub fn paint(
         for line in guides.lines(w, h) {
             fill(pixels, w, line.intersect(&clip), guides.color);
         }
+    }
+    if let (Some(annotations), Some(editor)) = (scene.annotations, editor) {
+        editor.draw(pixels, w, h, &annotations, clip, scene.accent());
     }
     if let (Some(sprite), Some(pixmap)) = (scene.label, label) {
         render::blit_argb(pixels, w, h, pixmap, sprite.ox, sprite.oy, clip);
@@ -408,6 +463,7 @@ mod tests {
             label: None,
             toolbar: None,
             loupe: None,
+            annotations: None,
         }
     }
 
@@ -497,6 +553,7 @@ mod tests {
             pixmap.as_ref(),
             label.as_ref(),
             loupe.as_ref(),
+            None,
             scene.screen(),
         );
         pixels
@@ -513,6 +570,7 @@ mod tests {
                 pixmap.as_ref(),
                 label.as_ref(),
                 loupe.as_ref(),
+                None,
                 rect,
             );
         }

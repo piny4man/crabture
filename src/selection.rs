@@ -856,6 +856,7 @@ mod tests {
             rect: (100, 50, 400, 300),
             surface_size: (1920, 1080),
             output_name: Some("DP-1".to_string()),
+            annotations: Vec::new(),
         };
         assert_eq!(LastRegion::from_selection(&selection), Some(region()));
         let unnamed = AreaSelection {

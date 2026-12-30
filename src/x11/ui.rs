@@ -5,6 +5,7 @@
 //! pixels (physical divided by the integer UI scale), like on Wayland.
 
 use crate::appearance::Appearance;
+use crate::editor::{self, EditCommand, Editor};
 use crate::loupe;
 use crate::open::WindowRect;
 use crate::overlay::{
@@ -16,7 +17,7 @@ use crate::overlay::{
     window_target_crosshair,
 };
 use crate::render;
-use crate::scene::{Guides, Outline, Scene, Sprite};
+use crate::scene::{Annotations, Guides, Outline, Rect, Scene, Sprite};
 use crate::selection::{self, KeyEffect, KeyModifiers, LastRegion, SizeEntry};
 use crate::session::{CaptureMode, GraphicalPreferences, SessionCommand};
 use image::RgbaImage;
@@ -25,6 +26,9 @@ use tiny_skia::Pixmap;
 
 const LEFT_BUTTON: u8 = 1;
 const RIGHT_BUTTON: u8 = 3;
+
+/// How near a stroke a click grabs it, in logical pixels.
+const GRAB_TOLERANCE: i32 = 6;
 
 /// What the overlay is open for.
 #[derive(Clone, Copy, Debug)]
@@ -94,7 +98,7 @@ impl Panel {
 
 /// The toolbar as last rendered, with the inputs it was rendered for.
 struct Toolbar {
-    key: (GraphicalPreferences, (u32, u32), Option<usize>),
+    key: (GraphicalPreferences, (u32, u32), Option<usize>, bool),
     pixmap: Pixmap,
     sprite: Sprite,
 }
@@ -144,6 +148,8 @@ pub struct Ui<'a> {
     /// The area captured last, which `r` brings back and whose ratio a Shift
     /// drag keeps.
     last_region: Option<LastRegion>,
+    /// The annotation editor, open on the area selected on that monitor.
+    editor: Option<(usize, Editor)>,
 }
 
 impl<'a> Ui<'a> {
@@ -193,6 +199,7 @@ impl<'a> Ui<'a> {
             label: None,
             label_generation: 0,
             last_region: None,
+            editor: None,
         };
         ui.pointer_moved(pointer);
         ui
@@ -208,6 +215,48 @@ impl<'a> Ui<'a> {
     pub fn with_last_region(mut self, last_region: Option<LastRegion>) -> Self {
         self.last_region = last_region;
         self
+    }
+
+    /// The annotation editor open on monitor `idx`, if any.
+    pub fn editor(&self, idx: usize) -> Option<&Editor> {
+        self.editor
+            .as_ref()
+            .filter(|(i, _)| *i == idx)
+            .map(|(_, editor)| editor)
+    }
+
+    /// `e`: open the editor on the confirmed area, when there is one and it
+    /// is not being dragged.
+    fn open_editor(&mut self) {
+        if self.editor.is_some()
+            || self
+                .preferences()
+                .is_none_or(|p| p.mode != CaptureMode::Area)
+        {
+            return;
+        }
+        let Some(idx) = self
+            .panels
+            .iter()
+            .position(|p| p.selection.is_some() && p.area_drag.is_none())
+        else {
+            return;
+        };
+        let Some((_, _, w, h)) = self.panels[idx].selection.filter(|r| r.2 > 0 && r.3 > 0) else {
+            return;
+        };
+        self.size_entry.clear();
+        let tolerance = GRAB_TOLERANCE * self.scale as i32;
+        self.editor = Some((idx, Editor::new((w, h), tolerance)));
+    }
+
+    /// A root position in the open editor's crop pixels.
+    fn editor_point(&self, root: (i32, i32)) -> Option<(i32, i32)> {
+        let (idx, _) = self.editor.as_ref()?;
+        let panel = &self.panels[*idx];
+        let (x, y, _, _) = panel.selection?;
+        let (px, py) = panel.local(root);
+        Some((px - x as i32, py - y as i32))
     }
 
     pub fn outcome(&self) -> Option<&Outcome> {
@@ -254,6 +303,13 @@ impl<'a> Ui<'a> {
 
     fn layout(&self, idx: usize, preferences: GraphicalPreferences) -> Vec<render::ToolButton> {
         let (w, h) = self.panels[idx].size;
+        if self.editor.is_some() {
+            return render::editor_toolbar_layout(
+                w as usize / self.scale,
+                h as usize / self.scale,
+                &self.appearance,
+            );
+        }
         render::toolbar_layout(
             w as usize / self.scale,
             h as usize / self.scale,
@@ -266,6 +322,14 @@ impl<'a> Ui<'a> {
     pub fn pointer_moved(&mut self, root: (i32, i32)) {
         self.pointer = root;
         if self.panels.is_empty() {
+            return;
+        }
+        if self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging()) {
+            if let Some(point) = self.editor_point(root)
+                && let Some((_, editor)) = &mut self.editor
+            {
+                editor.motion(point);
+            }
             return;
         }
         // A drag stays on the monitor it started on.
@@ -348,6 +412,17 @@ impl<'a> Ui<'a> {
             self.apply(command);
             return;
         }
+        if let Some((editing, _)) = self.editor {
+            // Only the monitor with the area takes presses: they draw or
+            // grab a shape, kept inside the area.
+            if editing == idx
+                && let Some(point) = self.editor_point(root)
+                && let Some((_, editor)) = &mut self.editor
+            {
+                editor.press(point);
+            }
+            return;
+        }
         match self.preferences() {
             Some(preferences) if preferences.mode == CaptureMode::Window => {
                 let panel = &self.panels[idx];
@@ -394,6 +469,13 @@ impl<'a> Ui<'a> {
     }
 
     pub fn button_released(&mut self, button: u8, root: (i32, i32)) {
+        if button == LEFT_BUTTON
+            && let Some(point) = self.editor_point(root)
+            && let Some((_, editor)) = &mut self.editor
+        {
+            editor.release(point);
+            return self.pointer_moved(root);
+        }
         if button != LEFT_BUTTON
             || self
                 .panels
@@ -496,6 +578,12 @@ impl<'a> Ui<'a> {
             }
             return;
         }
+        if self.editor.is_some() {
+            if let Some(command) = editor::session_key(keysym, self.modifiers) {
+                self.apply(command);
+            }
+            return;
+        }
         if self.selection_key(keysym) {
             return;
         }
@@ -514,6 +602,9 @@ impl<'a> Ui<'a> {
             Keysym::Return => self.apply(SessionCommand::Capture),
             Keysym::r | Keysym::R if preferences.mode == CaptureMode::Area => {
                 self.restore_last_region();
+            }
+            Keysym::e | Keysym::E if preferences.mode == CaptureMode::Area => {
+                self.apply(SessionCommand::Annotate);
             }
             Keysym::x | Keysym::X => {
                 if let Some(color) = self.loupe_color() {
@@ -554,6 +645,20 @@ impl<'a> Ui<'a> {
     }
 
     fn apply(&mut self, command: SessionCommand) {
+        match command {
+            SessionCommand::Annotate => self.open_editor(),
+            SessionCommand::Edit(EditCommand::Back) => self.editor = None,
+            SessionCommand::Edit(command) => {
+                if let Some((_, editor)) = &mut self.editor {
+                    editor.apply(command);
+                }
+            }
+            command => return self.apply_session(command),
+        }
+        self.pointer_moved(self.pointer);
+    }
+
+    fn apply_session(&mut self, command: SessionCommand) {
         let active_name = self.active_name();
         let Purpose::Hud(preferences) = &mut self.purpose else {
             return;
@@ -571,6 +676,8 @@ impl<'a> Ui<'a> {
             SessionCommand::SetCursor(cursor) => preferences.cursor = cursor,
             SessionCommand::SetGuides(guides) => preferences.guides = guides,
             SessionCommand::Cancel => self.outcome = Some(Outcome::Cancelled),
+            // `apply` takes the editor commands before they get here.
+            SessionCommand::Annotate | SessionCommand::Edit(_) => {}
             command @ SessionCommand::CopyColor(_) => {
                 self.outcome = Some(Outcome::Command(command));
             }
@@ -591,6 +698,7 @@ impl<'a> Ui<'a> {
                         )
                     },
                 );
+                let command = editor::annotate(command, self.editor.as_ref().map(|(_, e)| e));
                 self.outcome = Some(Outcome::Command(command));
             }
             SessionCommand::CaptureArea(_, _)
@@ -620,6 +728,7 @@ impl<'a> Ui<'a> {
             label: None,
             toolbar: None,
             loupe: None,
+            annotations: None,
         };
         let mode = self.preferences().map_or(CaptureMode::Area, |p| p.mode);
         if mode == CaptureMode::Area {
@@ -637,7 +746,14 @@ impl<'a> Ui<'a> {
                 scale,
                 colors.selection_border,
             );
-            if self.preferences().is_some_and(|p| p.guides) {
+            if let (Some(editor), Some((x, y, w, h))) = (self.editor(idx), panel.selection) {
+                let (x, y) = (x as usize, y as usize);
+                scene.annotations = Some(Annotations {
+                    rect: Rect::new(x, y, x + w as usize, y + h as usize),
+                    crop: editor.crop(),
+                    revision: editor.revision(),
+                });
+            } else if self.preferences().is_some_and(|p| p.guides) {
                 // Unclamped: past the monitor's edge the line is left out.
                 let (x, y) = (
                     self.pointer.0 - panel.origin.0,
@@ -677,8 +793,10 @@ impl<'a> Ui<'a> {
         if idx == self.active {
             scene.toolbar = self.render_toolbar();
         }
-        scene.label = self.render_label(idx);
-        scene.loupe = self.render_loupe(idx);
+        if self.editor.is_none() {
+            scene.label = self.render_label(idx);
+            scene.loupe = self.render_loupe(idx);
+        }
         scene
     }
 
@@ -839,7 +957,7 @@ impl<'a> Ui<'a> {
         let preferences = self.preferences()?;
         let panel = &self.panels[self.active];
         let hovered = panel.hovered_button;
-        let key = (preferences, panel.size, hovered);
+        let key = (preferences, panel.size, hovered, self.editor.is_some());
         if self.toolbar.as_ref().is_none_or(|t| t.key != key) {
             let layout = self.layout(self.active, preferences);
             self.toolbar_generation += 1;
@@ -871,6 +989,7 @@ fn rgb(frame: &RgbaImage, x: usize, y: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::{self, Shape};
     use crate::session::{AreaSelection, FullScreenSelection, WindowSelection};
 
     fn prefs(mode: CaptureMode) -> GraphicalPreferences {
@@ -1124,6 +1243,7 @@ mod tests {
                     rect: (150, 110, 200, 200),
                     surface_size: (1000, 800),
                     output_name: Some("DP-1".to_string()),
+                    annotations: Vec::new(),
                 },
                 prefs(CaptureMode::Area),
             ))
@@ -1403,6 +1523,7 @@ mod tests {
                     rect: (100, 100, 200, 150),
                     surface_size: (1000, 800),
                     output_name: Some("DP-2".to_string()),
+                    annotations: Vec::new(),
                 },
                 GraphicalPreferences {
                     output: OutputDestination::Clipboard,
@@ -1490,5 +1611,111 @@ mod tests {
                 Some("DP-1".to_string())
             ))
         );
+    }
+
+    /// The HUD in area mode with (100, 100, 300, 200) selected on DP-1.
+    fn annotating() -> Ui<'static> {
+        let mut ui = ui(Purpose::Hud(prefs(CaptureMode::Area)));
+        drag(&mut ui, (100, 100), (400, 300));
+        ui.key_pressed(Keysym::e);
+        assert!(ui.editor(0).is_some(), "e opens the editor");
+        ui
+    }
+
+    fn red_rect(a: (i32, i32), b: (i32, i32)) -> Shape {
+        Shape::rect(a, b, editor::DEFAULT_COLOR, editor::DEFAULT_WIDTH)
+    }
+
+    #[test]
+    fn e_opens_the_editor_only_on_a_confirmed_area() {
+        let mut ui = ui(Purpose::Hud(prefs(CaptureMode::Area)));
+        ui.key_pressed(Keysym::e);
+        assert!(ui.editor(0).is_none());
+        let ui = annotating();
+        assert!(ui.editor(1).is_none());
+        assert_eq!(ui.editor(0).map(Editor::crop), Some((300, 200)));
+    }
+
+    #[test]
+    fn a_drag_in_the_editor_draws_and_return_captures_with_it() {
+        let mut ui = annotating();
+        drag(&mut ui, (150, 150), (250, 200));
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 300, 200)));
+        ui.key_pressed(Keysym::Return);
+        assert_eq!(
+            ui.into_outcome(),
+            Outcome::Command(SessionCommand::CaptureArea(
+                AreaSelection {
+                    rect: (100, 100, 300, 200),
+                    surface_size: (1000, 800),
+                    output_name: Some("DP-1".to_string()),
+                    annotations: vec![red_rect((50, 50), (150, 100))],
+                },
+                prefs(CaptureMode::Area),
+            ))
+        );
+    }
+
+    #[test]
+    fn editor_keys_undo_redo_and_delete() {
+        let mut ui = annotating();
+        drag(&mut ui, (150, 150), (250, 200));
+        ui.set_modifiers(KeyModifiers {
+            ctrl: true,
+            ..KeyModifiers::default()
+        });
+        ui.key_pressed(Keysym::z);
+        assert!(ui.editor(0).unwrap().shapes().is_empty());
+        ui.key_pressed(Keysym::y);
+        assert_eq!(ui.editor(0).unwrap().shapes().len(), 1);
+        ui.set_modifiers(KeyModifiers::default());
+        // Click the stroke to select it, then delete it.
+        ui.button_pressed(LEFT_BUTTON, (150, 170));
+        ui.button_released(LEFT_BUTTON, (150, 170));
+        ui.key_pressed(Keysym::Delete);
+        assert!(ui.editor(0).unwrap().shapes().is_empty());
+        assert_eq!(ui.outcome(), None);
+    }
+
+    #[test]
+    fn escape_leaves_the_editor_and_keeps_the_area() {
+        let mut ui = annotating();
+        drag(&mut ui, (150, 150), (250, 200));
+        ui.key_pressed(Keysym::Escape);
+        assert_eq!(ui.outcome(), None);
+        assert!(ui.editor(0).is_none());
+        assert_eq!(selection_on(&ui, 0), Some((100, 100, 300, 200)));
+        // Without the editor, a drag inside the area moves it again.
+        drag(&mut ui, (200, 200), (210, 200));
+        assert_eq!(selection_on(&ui, 0), Some((110, 100, 300, 200)));
+    }
+
+    #[test]
+    fn the_editor_scene_shows_the_shapes_and_its_own_toolbar() {
+        let mut ui = annotating();
+        drag(&mut ui, (150, 150), (250, 200));
+        let scene = ui.scene(0);
+        let annotations = scene.annotations.expect("the editor draws on the area");
+        assert_eq!(
+            annotations.rect,
+            crate::scene::Rect::new(100, 100, 400, 300)
+        );
+        assert_eq!(annotations.crop, (300, 200));
+        assert!(scene.label.is_none() && scene.loupe.is_none());
+        assert!(ui.scene(1).annotations.is_none());
+        // The toolbar is the editor's row: its Done button captures.
+        let layout = render::editor_toolbar_layout(1000, 800, &Appearance::bundled());
+        let done = layout
+            .iter()
+            .find(|b| b.command == SessionCommand::Capture)
+            .unwrap();
+        let (x, y, w, h) = done.rect;
+        let at = ((x + w / 2.0) as i32, (y + h / 2.0) as i32);
+        ui.button_pressed(LEFT_BUTTON, at);
+        assert!(matches!(
+            ui.outcome(),
+            Some(Outcome::Command(SessionCommand::CaptureArea(selection, _)))
+                if selection.annotations.len() == 1
+        ));
     }
 }

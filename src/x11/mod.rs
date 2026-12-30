@@ -14,6 +14,7 @@ mod ui;
 pub use ui::{Outcome, Purpose};
 
 use crate::appearance::Appearance;
+use crate::editor::Editor;
 use crate::open::WindowRect;
 use crate::perf;
 use crate::scene::{self, Rect, Scene};
@@ -381,7 +382,7 @@ impl X11 {
             let toolbar = scene.toolbar.and_then(|_| ui.toolbar_pixmap());
             let label = scene.label.and_then(|_| ui.label_pixmap());
             let loupe = scene.loupe.and_then(|_| ui.loupe_pixmap());
-            window.show(self, scene, toolbar, label, loupe)?;
+            window.show(self, scene, toolbar, label, loupe, ui.editor(idx))?;
         }
         Ok(())
     }
@@ -509,9 +510,18 @@ impl<'a> OverlayWindow<'a> {
         toolbar: Option<&Pixmap>,
         label: Option<&Pixmap>,
         loupe: Option<&Pixmap>,
+        editor: Option<&Editor>,
     ) -> Result<()> {
-        for rect in scene::damage(self.scene.as_ref(), &scene) {
-            scene::paint(&mut self.overlay, &scene, toolbar, label, loupe, rect);
+        for rect in scene::damage_with(self.scene.as_ref(), &scene, editor) {
+            scene::paint(
+                &mut self.overlay,
+                &scene,
+                toolbar,
+                label,
+                loupe,
+                editor,
+                rect,
+            );
             self.put(x11, rect)?;
         }
         self.scene = Some(scene);
@@ -719,12 +729,7 @@ fn draw_cursor(image: &mut image::RgbaImage, monitor: (i32, i32), cursor: &Curso
 
 /// One premultiplied ARGB pixel over an opaque RGB one, as `0x00RRGGBB`.
 fn blend(over: u32, under: [u8; 3]) -> u32 {
-    let [alpha, r, g, b] = over.to_be_bytes();
-    let keep = 255 - u32::from(alpha);
-    let mix = |over: u8, under: u8| {
-        (u32::from(over) + (u32::from(under) * keep + 127) / 255).min(255) as u8
-    };
-    u32::from_be_bytes([0, mix(r, under[0]), mix(g, under[1]), mix(b, under[2])])
+    crate::render::blend_over(over, under)
 }
 
 /// The modifiers an X event's state holds.
