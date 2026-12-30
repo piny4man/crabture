@@ -11,7 +11,7 @@
 //! canvas.
 
 use crate::appearance::Appearance;
-use crate::editor::EditCommand;
+use crate::editor::{EditCommand, Tool, Tools};
 use crate::scene::Rect;
 use crate::session::SessionCommand;
 use crate::session::{CaptureMode, GraphicalPreferences, OutputDestination, SaveLocationChoice};
@@ -85,6 +85,11 @@ enum ToolKind {
         hint: Hint,
         accent: bool,
     },
+    /// An editor tool, by its label (its key is the first letter), on the
+    /// selected pill when it is the one drawing.
+    Tool { label: &'static str, active: bool },
+    /// The editor's stroke colour, as a dot.
+    Swatch { color: u32, shortcut: char },
 }
 
 /// The key hint drawn after an action label.
@@ -95,6 +100,8 @@ enum Hint {
     /// The Return key, drawn as a vector ↵: common UI fonts (including the
     /// bundled Roboto) have no U+23CE glyph.
     Return,
+    /// No hint: the label alone, where the row has no room for one.
+    None,
 }
 
 /// A laid-out toolbar button.  `rect` is in logical surface coordinates so the
@@ -164,15 +171,36 @@ fn chip_width(font: &FontVec, category: &str, value: &str, shortcut: char) -> f3
         + BTN_PAD_X
 }
 
+/// A tool shows its label alone: its key is the label's first letter.
+fn tool_width(font: &FontVec, label: &str) -> f32 {
+    BTN_PAD_X + text_width(font, label, LABEL_PX) + BTN_PAD_X
+}
+
+/// The diameter of the colour dot on the editor's Color button.
+const SWATCH_DOT: f32 = 14.0;
+
+fn swatch_width(font: &FontVec, shortcut: char) -> f32 {
+    BTN_PAD_X
+        + SWATCH_DOT
+        + SHORT_GAP
+        + text_width(font, &shortcut.to_string(), SHORT_PX)
+        + BTN_PAD_X
+}
+
 fn hint_width(font: &FontVec, hint: Hint) -> f32 {
     match hint {
         Hint::Key(key) => text_width(font, key, SHORT_PX),
         Hint::Return => RETURN_W,
+        Hint::None => 0.0,
     }
 }
 
 fn action_width(font: &FontVec, label: &str, hint: Hint) -> f32 {
-    BTN_PAD_X + text_width(font, label, LABEL_PX) + HINT_GAP + hint_width(font, hint) + BTN_PAD_X
+    let hint = match hint {
+        Hint::None => 0.0,
+        hint => HINT_GAP + hint_width(font, hint),
+    };
+    BTN_PAD_X + text_width(font, label, LABEL_PX) + hint + BTN_PAD_X
 }
 
 /// Build the toolbar layout in logical surface coordinates.  `frame_cursor`
@@ -295,52 +323,79 @@ fn action(
 }
 
 /// The annotation editor's toolbar row, in place of the main one while the
-/// editor is open: its tool, the history and the way out.  The tool shows as
-/// the active mode when drawn with area preferences.
+/// editor is open: its tools, what they draw with, the history and the way
+/// out.  `tools` marks the current tool and fills in the settings.
 #[hotpath::measure]
 pub fn editor_toolbar_layout(
     surface_w: usize,
     surface_h: usize,
     appearance: &Appearance,
+    tools: Tools,
 ) -> Vec<ToolButton> {
     if surface_w == 0 || surface_h == 0 {
         return Vec::new();
     }
     let font = appearance.font();
-    let edit = |label, key, command| {
+    let mut specs: Vec<Spec> = Tool::ALL
+        .iter()
+        .map(|&tool| {
+            let label = tool.label();
+            (
+                ToolKind::Tool {
+                    label,
+                    active: tool == tools.tool,
+                },
+                tool_width(font, label),
+                0,
+                SessionCommand::Edit(EditCommand::Tool(tool)),
+            )
+        })
+        .collect();
+    let chip = |category, value: String, shortcut, command| {
+        let w = chip_width(font, category, &value, shortcut);
+        let kind = ToolKind::Chip {
+            category,
+            value,
+            shortcut,
+        };
+        (kind, w, 1, SessionCommand::Edit(command))
+    };
+    specs.push((
+        ToolKind::Swatch {
+            color: tools.color,
+            shortcut: 'C',
+        },
+        swatch_width(font, 'C'),
+        1,
+        SessionCommand::Edit(EditCommand::NextColor),
+    ));
+    let fill = if tools.fill { "On" } else { "Off" };
+    specs.push(chip("Fill", fill.into(), 'F', EditCommand::ToggleFill));
+    let width = format!("{} px", tools.width);
+    specs.push(chip("Width", width, 'W', EditCommand::CycleWidth));
+    // Their keys, Ctrl+Z, Ctrl+Y and Delete, go without saying.
+    let edit = |label, command| {
         let (kind, w, _, command) = action(
             font,
             label,
-            Hint::Key(key),
+            Hint::None,
             false,
             SessionCommand::Edit(command),
         );
-        (kind, w, 1, command)
+        (kind, w, 2, command)
     };
-    let specs = vec![
-        (
-            ToolKind::Mode {
-                icon: Icon::Area,
-                label: "Rect",
-                shortcut: 'R',
-                mode: CaptureMode::Area,
-            },
-            mode_width(font, "Rect", 'R'),
-            0,
-            SessionCommand::Edit(EditCommand::Rect),
-        ),
-        edit("Undo", "ctrl z", EditCommand::Undo),
-        edit("Redo", "ctrl y", EditCommand::Redo),
-        edit("Delete", "del", EditCommand::Delete),
-        action(font, "Done", Hint::Return, true, SessionCommand::Capture),
-        action(
-            font,
-            "Back",
-            Hint::Key("esc"),
-            false,
-            SessionCommand::Edit(EditCommand::Back),
-        ),
-    ];
+    specs.push(edit("Undo", EditCommand::Undo));
+    specs.push(edit("Redo", EditCommand::Redo));
+    specs.push(edit("Delete", EditCommand::Delete));
+    let done = action(font, "Done", Hint::Return, true, SessionCommand::Capture);
+    let back = action(
+        font,
+        "Back",
+        Hint::Key("esc"),
+        false,
+        SessionCommand::Edit(EditCommand::Back),
+    );
+    specs.extend([done, back].map(|(kind, w, _, command)| (kind, w, 3, command)));
     place(specs, surface_w, surface_h)
 }
 
@@ -690,7 +745,11 @@ fn render_button(
     let font = appearance.font();
     // Background: selection pill for the active mode, accent for Capture, hover
     // wash otherwise.
-    let active_mode = matches!(button.kind, ToolKind::Mode { mode, .. } if mode == prefs.mode);
+    let active_mode = match button.kind {
+        ToolKind::Mode { mode, .. } => mode == prefs.mode,
+        ToolKind::Tool { active, .. } => active,
+        _ => false,
+    };
     let accent_action = matches!(button.kind, ToolKind::Action { accent: true, .. });
     if active_mode {
         fill_round_rect(pm, px, py, pw, ph, BTN_RADIUS * scale, colors.selected);
@@ -800,6 +859,49 @@ fn render_button(
                 colors.text_muted,
             );
         }
+        ToolKind::Tool { label, .. } => {
+            let label_color = if active_mode {
+                colors.selected_label
+            } else {
+                colors.text
+            };
+            draw_text(
+                pm,
+                font,
+                px + BTN_PAD_X * scale,
+                baseline,
+                label,
+                LABEL_PX * scale,
+                label_color,
+            );
+        }
+        ToolKind::Swatch { color, shortcut } => {
+            let dot_x = px + BTN_PAD_X * scale;
+            let d = SWATCH_DOT * scale;
+            let dot_y = py + (ph - d) / 2.0;
+            let [a, r, g, b] = color.to_be_bytes();
+            // A ring in the text colour keeps a dark or light dot visible.
+            fill_round_rect(pm, dot_x, dot_y, d, d, d / 2.0, colors.text_muted);
+            let inset = scale.max(1.0);
+            fill_round_rect(
+                pm,
+                dot_x + inset,
+                dot_y + inset,
+                d - 2.0 * inset,
+                d - 2.0 * inset,
+                d / 2.0 - inset,
+                (r, g, b, a),
+            );
+            draw_text(
+                pm,
+                font,
+                dot_x + d + SHORT_GAP * scale,
+                baseline,
+                &shortcut.to_string(),
+                SHORT_PX * scale,
+                colors.text_muted,
+            );
+        }
         ToolKind::Action {
             label,
             hint,
@@ -838,6 +940,7 @@ fn render_button(
                     hint_color,
                 ),
                 Hint::Return => draw_return_arrow(pm, hint_x, py + ph / 2.0, scale, hint_color),
+                Hint::None => {}
             }
         }
     }
@@ -990,32 +1093,70 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_row_has_its_tools_history_and_done() {
-        use crate::editor::EditCommand;
-        let layout = editor_toolbar_layout(1920, 1080, &appearance());
+    fn the_editor_row_has_its_tools_settings_history_and_done() {
+        use crate::editor::{EditCommand, Tool, Tools};
+        let tools = Tools {
+            tool: Tool::Ellipse,
+            fill: true,
+            color: 0xff34_c759,
+            width: 6,
+        };
+        let layout = editor_toolbar_layout(1920, 1080, &appearance(), tools);
         let commands: Vec<_> = layout.iter().map(|b| b.command.clone()).collect();
-        assert_eq!(
-            commands,
-            [
-                SessionCommand::Edit(EditCommand::Rect),
-                SessionCommand::Edit(EditCommand::Undo),
-                SessionCommand::Edit(EditCommand::Redo),
-                SessionCommand::Edit(EditCommand::Delete),
-                SessionCommand::Capture,
-                SessionCommand::Edit(EditCommand::Back),
-            ]
-        );
+        let mut expected: Vec<_> = Tool::ALL
+            .iter()
+            .map(|&t| SessionCommand::Edit(EditCommand::Tool(t)))
+            .collect();
+        expected.extend([
+            SessionCommand::Edit(EditCommand::NextColor),
+            SessionCommand::Edit(EditCommand::ToggleFill),
+            SessionCommand::Edit(EditCommand::CycleWidth),
+            SessionCommand::Edit(EditCommand::Undo),
+            SessionCommand::Edit(EditCommand::Redo),
+            SessionCommand::Edit(EditCommand::Delete),
+            SessionCommand::Capture,
+            SessionCommand::Edit(EditCommand::Back),
+        ]);
+        assert_eq!(commands, expected);
         let groups: Vec<_> = layout.iter().map(|b| b.group).collect();
-        assert_eq!(groups, [0, 1, 1, 1, 2, 2]);
+        assert_eq!(groups, [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3]);
         // Laid out left to right with a wider gap between groups.
         let gap = |i: usize| layout[i + 1].rect.0 - (layout[i].rect.0 + layout[i].rect.2);
-        assert_eq!(gap(1), BTN_GAP);
-        assert_eq!(gap(0), GROUP_GAP);
-        assert_eq!(gap(3), GROUP_GAP);
-        // The Rect tool shows as the active mode.
-        let p = prefs();
-        assert!(render_toolbar(&layout, p, &appearance(), 1, None).is_some());
-        assert!(matches!(layout[0].kind, ToolKind::Mode { mode, .. } if mode == p.mode));
+        assert_eq!(gap(0), BTN_GAP);
+        assert_eq!(gap(5), GROUP_GAP);
+        assert_eq!(gap(8), GROUP_GAP);
+        assert_eq!(gap(11), GROUP_GAP);
+        // Only the current tool is active; the settings show what is set.
+        let active: Vec<_> = layout
+            .iter()
+            .filter(|b| matches!(b.kind, ToolKind::Tool { active: true, .. }))
+            .map(|b| b.command.clone())
+            .collect();
+        assert_eq!(
+            active,
+            [SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse))]
+        );
+        assert!(matches!(
+            layout[6].kind,
+            ToolKind::Swatch {
+                color: 0xff34_c759,
+                ..
+            }
+        ));
+        let value = |i: usize| match &layout[i].kind {
+            ToolKind::Chip { value, .. } => value.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(value(7), "On");
+        assert_eq!(value(8), "6 px");
+        assert!(render_toolbar(&layout, prefs(), &appearance(), 1, None).is_some());
+        // It fits a 1280 px wide screen.
+        let narrow = editor_toolbar_layout(1280, 800, &appearance(), tools);
+        let last = narrow.last().unwrap().rect;
+        assert!(
+            narrow[0].rect.0 > 0.0 && last.0 + last.2 < 1280.0,
+            "{last:?}"
+        );
     }
 
     fn cursor_chip(prefs: GraphicalPreferences, frame_cursor: bool) -> (String, SessionCommand) {

@@ -26,6 +26,9 @@ use tiny_skia::Pixmap;
 
 const LEFT_BUTTON: u8 = 1;
 const RIGHT_BUTTON: u8 = 3;
+/// The core protocol's wheel: buttons 4 and 5 are a step up and down.
+const WHEEL_UP: u8 = 4;
+const WHEEL_DOWN: u8 = 5;
 
 /// How near a stroke a click grabs it, in logical pixels.
 const GRAB_TOLERANCE: i32 = 6;
@@ -98,7 +101,12 @@ impl Panel {
 
 /// The toolbar as last rendered, with the inputs it was rendered for.
 struct Toolbar {
-    key: (GraphicalPreferences, (u32, u32), Option<usize>, bool),
+    key: (
+        GraphicalPreferences,
+        (u32, u32),
+        Option<usize>,
+        Option<editor::Tools>,
+    ),
     pixmap: Pixmap,
     sprite: Sprite,
 }
@@ -247,7 +255,9 @@ impl<'a> Ui<'a> {
         };
         self.size_entry.clear();
         let tolerance = GRAB_TOLERANCE * self.scale as i32;
-        self.editor = Some((idx, Editor::new((w, h), tolerance)));
+        let editor =
+            Editor::new((w, h), tolerance).with_palette(editor::palette(&self.appearance.colors));
+        self.editor = Some((idx, editor));
     }
 
     /// A root position in the open editor's crop pixels.
@@ -303,11 +313,12 @@ impl<'a> Ui<'a> {
 
     fn layout(&self, idx: usize, preferences: GraphicalPreferences) -> Vec<render::ToolButton> {
         let (w, h) = self.panels[idx].size;
-        if self.editor.is_some() {
+        if let Some((_, editor)) = &self.editor {
             return render::editor_toolbar_layout(
                 w as usize / self.scale,
                 h as usize / self.scale,
                 &self.appearance,
+                editor.tools(),
             );
         }
         render::toolbar_layout(
@@ -399,6 +410,15 @@ impl<'a> Ui<'a> {
         self.pointer_moved(root);
         if button == RIGHT_BUTTON {
             self.cancel();
+        }
+        // In the editor the wheel sets the stroke width.
+        if let (WHEEL_UP | WHEEL_DOWN, Some(_)) = (button, &self.editor) {
+            let command = if button == WHEEL_UP {
+                EditCommand::Wider
+            } else {
+                EditCommand::Narrower
+            };
+            return self.apply(SessionCommand::Edit(command));
         }
         if button != LEFT_BUTTON || self.panels.is_empty() {
             return;
@@ -526,6 +546,10 @@ impl<'a> Ui<'a> {
     /// The modifiers held for the next key press.
     pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
         self.modifiers = modifiers;
+        // Shift squares or snaps the shape being drawn.
+        if let Some((_, editor)) = &mut self.editor {
+            editor.set_constrain(modifiers.shift);
+        }
     }
 
     /// The monitor the selection keys act on: the one with the selection,
@@ -957,7 +981,8 @@ impl<'a> Ui<'a> {
         let preferences = self.preferences()?;
         let panel = &self.panels[self.active];
         let hovered = panel.hovered_button;
-        let key = (preferences, panel.size, hovered, self.editor.is_some());
+        let tools = self.editor.as_ref().map(|(_, e)| e.tools());
+        let key = (preferences, panel.size, hovered, tools);
         if self.toolbar.as_ref().is_none_or(|t| t.key != key) {
             let layout = self.layout(self.active, preferences);
             self.toolbar_generation += 1;
@@ -1622,8 +1647,49 @@ mod tests {
         ui
     }
 
+    /// The editor's first colour: the theme's accent.
+    fn first_color() -> u32 {
+        editor::palette(&Appearance::bundled().colors)[0]
+    }
+
     fn red_rect(a: (i32, i32), b: (i32, i32)) -> Shape {
-        Shape::rect(a, b, editor::DEFAULT_COLOR, editor::DEFAULT_WIDTH)
+        Shape::rect(a, b, first_color(), editor::DEFAULT_WIDTH)
+    }
+
+    #[test]
+    fn the_wheel_shift_and_tool_keys_shape_the_next_drawing() {
+        let mut ui = annotating();
+        // Wheel up widens the stroke, down narrows it.
+        for _ in 0..3 {
+            ui.button_pressed(4, (200, 200));
+        }
+        ui.button_pressed(5, (200, 200));
+        let tools = ui.editor(0).unwrap().tools();
+        assert_eq!(tools.width, editor::DEFAULT_WIDTH + 2);
+        assert_eq!(tools.color, first_color());
+        assert!(ui.editor(0).unwrap().shapes().is_empty());
+        // `e` picks the ellipse, Shift makes it a circle.
+        ui.key_pressed(Keysym::e);
+        ui.set_modifiers(KeyModifiers {
+            shift: true,
+            ..KeyModifiers::default()
+        });
+        drag(&mut ui, (150, 150), (250, 180));
+        assert_eq!(
+            ui.editor(0).unwrap().shapes(),
+            [Shape::ellipse(
+                (50, 50),
+                (150, 150),
+                first_color(),
+                editor::DEFAULT_WIDTH + 2
+            )]
+        );
+        // The toolbar follows the tool: a new tool redraws it.
+        ui.scene(0);
+        let before = ui.toolbar_pixmap().cloned().expect("a toolbar");
+        ui.key_pressed(Keysym::a);
+        ui.scene(0);
+        assert_ne!(ui.toolbar_pixmap(), Some(&before));
     }
 
     #[test]
@@ -1704,7 +1770,8 @@ mod tests {
         assert!(scene.label.is_none() && scene.loupe.is_none());
         assert!(ui.scene(1).annotations.is_none());
         // The toolbar is the editor's row: its Done button captures.
-        let layout = render::editor_toolbar_layout(1000, 800, &Appearance::bundled());
+        let tools = ui.editor(0).unwrap().tools();
+        let layout = render::editor_toolbar_layout(1000, 800, &Appearance::bundled(), tools);
         let done = layout
             .iter()
             .find(|b| b.command == SessionCommand::Capture)
