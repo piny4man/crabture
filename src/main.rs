@@ -24,6 +24,7 @@ mod loupe;
 mod open;
 mod overlay;
 mod perf;
+mod redact;
 mod render;
 mod scene;
 mod selection;

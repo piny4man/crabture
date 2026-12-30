@@ -8,6 +8,8 @@
 //! what the overlay showed.
 
 use crate::appearance::ColorSet;
+use crate::redact;
+pub use crate::redact::Backdrop;
 use crate::render;
 use crate::scene::{Annotations, Rect};
 use crate::selection::KeyModifiers;
@@ -15,7 +17,8 @@ use crate::session::SessionCommand;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use std::cell::RefCell;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
+    PixmapPaint, Stroke, Transform,
 };
 
 /// The stroke a new editor starts with: opaque red (straight ARGB), 4 crop
@@ -60,6 +63,25 @@ const CHUNK: i32 = 24;
 /// resized shape damages both where it was and where it is.
 const MAX_DAMAGE_PIECES: usize = 32;
 
+/// The side of one pixelate block, in crop pixels.
+const PIXEL_BLOCK: f32 = 12.0;
+
+/// The radius of each of the blur's box passes, in crop pixels.
+const BLUR_RADIUS: f32 = 8.0;
+
+/// How dark a spotlight makes everything outside its boxes: the alpha of
+/// the black laid over it.
+const SPOTLIGHT_DIM: u8 = 0x99;
+
+/// Damage that repaints the whole crop, whatever its size: a spotlight
+/// changes everything outside it.
+const EVERYWHERE: Rect = Rect {
+    x0: 0,
+    y0: 0,
+    x1: 1 << 20,
+    y1: 1 << 20,
+};
+
 /// What a press in the editor draws.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Tool {
@@ -71,17 +93,41 @@ pub enum Tool {
     Pen,
     /// A wide translucent freehand stroke.
     Marker,
+    /// A box of large blocks in place of what is under it.
+    Pixelate,
+    /// A box of what is under it, blurred.
+    Blur,
+    /// Boxes kept as they are, everything else dimmed.
+    Spotlight,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 6] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Arrow,
         Tool::Line,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Pen,
         Tool::Marker,
+        Tool::Pixelate,
+        Tool::Blur,
+        Tool::Spotlight,
     ];
+
+    /// The key that picks it, a letter of its label: the first, but for
+    /// the pixelate box, whose `p` the pen has.
+    #[cfg(test)]
+    pub fn key(self) -> char {
+        match self {
+            Tool::Pixelate => 'x',
+            _ => self
+                .label()
+                .chars()
+                .next()
+                .unwrap_or(' ')
+                .to_ascii_lowercase(),
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -91,6 +137,9 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Pen => "Pen",
             Tool::Marker => "Marker",
+            Tool::Pixelate => "Pixelate",
+            Tool::Blur => "Blur",
+            Tool::Spotlight => "Spotlight",
         }
     }
 }
@@ -169,6 +218,26 @@ pub enum ShapeKind {
     Marker {
         points: Vec<(i32, i32)>,
     },
+    /// A box, ordered as for `Rect`, that redacts or spotlights what is
+    /// under it.
+    Redact {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        style: Redaction,
+    },
+}
+
+/// What a [`ShapeKind::Redact`] box does to the pixels under it.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Redaction {
+    /// Puts blocks of their mean colour in their place.
+    Pixelate,
+    /// Puts them blurred in their place.
+    Blur,
+    /// Keeps them, and dims everything outside every spotlight.
+    Spotlight,
 }
 
 /// One annotation: its geometry, straight-alpha ARGB color and stroke width.
@@ -394,6 +463,23 @@ impl Shape {
         }
     }
 
+    /// A redaction or spotlight box with corners `a` and `b`.  It has no
+    /// colour or stroke of its own.
+    pub fn redact(a: (i32, i32), b: (i32, i32), style: Redaction) -> Shape {
+        let (x0, y0, x1, y1) = ordered(a, b);
+        Shape {
+            kind: ShapeKind::Redact {
+                x0,
+                y0,
+                x1,
+                y1,
+                style,
+            },
+            color: 0,
+            width: 0,
+        }
+    }
+
     /// The same rectangle or ellipse, filled or outlined; any other shape
     /// as it is.
     pub fn filled(mut self, on: bool) -> Shape {
@@ -406,16 +492,18 @@ impl Shape {
     fn is_filled(&self) -> bool {
         matches!(
             self.kind,
-            ShapeKind::Rect { fill: true, .. } | ShapeKind::Ellipse { fill: true, .. }
+            ShapeKind::Rect { fill: true, .. }
+                | ShapeKind::Ellipse { fill: true, .. }
+                | ShapeKind::Redact { .. }
         )
     }
 
     /// The box its geometry spans, stroke not included.
     fn extent(&self) -> (i32, i32, i32, i32) {
         match &self.kind {
-            ShapeKind::Rect { x0, y0, x1, y1, .. } | ShapeKind::Ellipse { x0, y0, x1, y1, .. } => {
-                (*x0, *y0, *x1, *y1)
-            }
+            ShapeKind::Rect { x0, y0, x1, y1, .. }
+            | ShapeKind::Ellipse { x0, y0, x1, y1, .. }
+            | ShapeKind::Redact { x0, y0, x1, y1, .. } => (*x0, *y0, *x1, *y1),
             ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => ordered(*a, *b),
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => extent_of(points),
         }
@@ -457,6 +545,10 @@ impl Shape {
     pub fn damage(&self) -> Vec<Rect> {
         let m = self.margin();
         match &self.kind {
+            ShapeKind::Redact {
+                style: Redaction::Spotlight,
+                ..
+            } => vec![EVERYWHERE],
             _ if self.is_filled() => vec![self.bounds()],
             ShapeKind::Rect { x0, y0, x1, y1, .. } => {
                 let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
@@ -484,6 +576,7 @@ impl Shape {
                 rects
             }
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => polyline_damage(points, m),
+            ShapeKind::Redact { .. } => vec![self.bounds()],
         }
     }
 
@@ -536,6 +629,10 @@ impl Shape {
             }
             ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => near_segments(&[*a, *b]),
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => near_segments(points),
+            ShapeKind::Redact { x0, y0, x1, y1, .. } => {
+                let within = |v: i32, lo: i32, hi: i32| v >= lo - t && v <= hi + t;
+                within(x, *x0, *x1) && within(y, *y0, *y1)
+            }
         }
     }
 
@@ -544,7 +641,7 @@ impl Shape {
     /// arrow.  A freehand stroke has none.
     pub fn handles(&self) -> Vec<(Handle, (i32, i32))> {
         match &self.kind {
-            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } => {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Redact { .. } => {
                 let (x0, y0, x1, y1) = self.extent();
                 let at = |side: Option<bool>, lo: i32, hi: i32| match side {
                     Some(false) => lo,
@@ -600,6 +697,22 @@ impl Shape {
                     _ => Shape::ellipse,
                 };
                 make(anchor, far, color, width).filled(*fill)
+            }
+            (ShapeKind::Redact { style, .. }, Handle::Side(hx, hy)) => {
+                let (x0, y0, x1, y1) = self.extent();
+                let anchor = (
+                    if hx == Some(false) { x1 } else { x0 },
+                    if hy == Some(false) { y1 } else { y0 },
+                );
+                let point = match (hx, hy) {
+                    (Some(_), Some(_)) if constrain => square(anchor, point, crop),
+                    _ => point,
+                };
+                let far = (
+                    if hx.is_some() { point.0 } else { x1 },
+                    if hy.is_some() { point.1 } else { y1 },
+                );
+                Shape::redact(anchor, far, *style)
             }
             (ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b }, Handle::End(end)) => {
                 let anchor = if end { *a } else { *b };
@@ -680,6 +793,19 @@ impl Shape {
             ShapeKind::Marker { points } => ShapeKind::Marker {
                 points: points.iter().copied().map(at).collect(),
             },
+            ShapeKind::Redact {
+                x0,
+                y0,
+                x1,
+                y1,
+                style,
+            } => ShapeKind::Redact {
+                x0: x0 + dx,
+                y0: y0 + dy,
+                x1: x1 + dx,
+                y1: y1 + dy,
+                style: *style,
+            },
         };
         Shape {
             kind,
@@ -706,7 +832,9 @@ impl Shape {
     fn is_degenerate(&self) -> bool {
         let (x0, y0, x1, y1) = self.extent();
         match &self.kind {
-            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } => x1 - x0 < 2 || y1 - y0 < 2,
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Redact { .. } => {
+                x1 - x0 < 2 || y1 - y0 < 2
+            }
             ShapeKind::Line { .. } | ShapeKind::Arrow { .. } => x1 - x0 < 3 && y1 - y0 < 3,
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => {
                 points.len() < 2 || (x1 - x0 < 2 && y1 - y0 < 2)
@@ -826,13 +954,172 @@ impl Shape {
                     pixmap.stroke_path(&path, &paint, &stroke, transform, None);
                 }
             }
+            // Drawn from what is under them, by `rasterize`.
+            ShapeKind::Redact { .. } => {}
         }
+    }
+}
+
+/// The pixels under the shapes and what was last made of them: the
+/// pixelated and blurred boxes, kept while their box stays put.
+#[derive(Clone, Debug)]
+pub struct Redactor {
+    backdrop: Backdrop,
+    /// Backdrop pixels per crop pixel on each axis.
+    scale: (f32, f32),
+    patches: Vec<(Patch, Pixmap)>,
+}
+
+/// A redacted box: its style and where it is, in backdrop pixels.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Patch {
+    style: Redaction,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Redactor {
+    /// Redaction from `backdrop`, `scale` of its pixels per crop pixel.
+    pub fn new(backdrop: Backdrop, scale: (f32, f32)) -> Self {
+        Self {
+            backdrop,
+            scale,
+            patches: Vec::new(),
+        }
+    }
+
+    /// The box `extent` in crop pixels as backdrop pixels, cut to it.
+    fn patch_at(&self, style: Redaction, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> Option<Patch> {
+        let (sx, sy) = self.scale;
+        let axis = |lo: i32, hi: i32, s: f32, max: u32| {
+            let lo = ((lo as f32 * s).floor().max(0.0) as u32).min(max);
+            let hi = ((hi as f32 * s).ceil().max(0.0) as u32).min(max);
+            (lo, hi.saturating_sub(lo))
+        };
+        let (x, w) = axis(x0, x1, sx, self.backdrop.width);
+        let (y, h) = axis(y0, y1, sy, self.backdrop.height);
+        (w > 0 && h > 0).then_some(Patch { style, x, y, w, h })
+    }
+
+    /// The opaque pixels that take `patch`'s place, made again only when
+    /// it is not one of the last ones made.
+    fn pixmap<'u>(
+        &mut self,
+        patch: Patch,
+        used: &'u mut Vec<(Patch, Pixmap)>,
+    ) -> Option<&'u Pixmap> {
+        let made = match self.patches.iter().position(|(p, _)| *p == patch) {
+            Some(i) => self.patches.swap_remove(i).1,
+            None => {
+                let (w, h) = (patch.w as usize, patch.h as usize);
+                let region = self.backdrop.region(patch.x, patch.y, patch.w, patch.h);
+                let s = self.scale.0.max(self.scale.1);
+                let pixels = match patch.style {
+                    Redaction::Blur => {
+                        redact::blur(&region, w, h, (BLUR_RADIUS * s).round() as usize)
+                    }
+                    _ => redact::pixelate(&region, w, h, (PIXEL_BLOCK * s).round() as usize),
+                };
+                let mut pixmap = Pixmap::new(patch.w, patch.h)?;
+                for (out, px) in pixmap
+                    .data_mut()
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(pixels)
+                {
+                    let [_, r, g, b] = px.to_be_bytes();
+                    *out = [r, g, b, 255];
+                }
+                pixmap
+            }
+        };
+        used.push((patch, made));
+        used.last().map(|(_, p)| p)
     }
 }
 
 /// Draw `shapes` onto `pixmap` through `transform`, which maps crop pixels
 /// onto it.  The on-screen and the exported image are both drawn by this.
-pub fn rasterize(shapes: &[Shape], pixmap: &mut Pixmap, transform: Transform) {
+///
+/// The pixelated and blurred boxes go first, opaque, made from `redactor`'s
+/// pixels; black boxes stand in for them without one.  Then the spotlights
+/// dim everything outside all of them, and the other shapes go on top.
+pub fn rasterize(
+    shapes: &[Shape],
+    pixmap: &mut Pixmap,
+    transform: Transform,
+    mut redactor: Option<&mut Redactor>,
+) {
+    let mut used = Vec::new();
+    let mut spotlights = Vec::new();
+    for shape in shapes {
+        let ShapeKind::Redact { style, .. } = shape.kind else {
+            continue;
+        };
+        let (x0, y0, x1, y1) = shape.extent();
+        let Some(rect) = tiny_skia::Rect::from_ltrb(x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+        else {
+            continue;
+        };
+        if style == Redaction::Spotlight {
+            spotlights.push(rect);
+            continue;
+        }
+        match redactor.as_deref_mut() {
+            Some(r) => {
+                let scale = r.scale;
+                let Some(patch) = r.patch_at(style, shape.extent()) else {
+                    continue;
+                };
+                let Some(patch_pixmap) = r.pixmap(patch, &mut used) else {
+                    continue;
+                };
+                let paint = PixmapPaint {
+                    quality: FilterQuality::Nearest,
+                    ..PixmapPaint::default()
+                };
+                let to = transform.pre_scale(1.0 / scale.0, 1.0 / scale.1);
+                pixmap.draw_pixmap(
+                    patch.x as i32,
+                    patch.y as i32,
+                    patch_pixmap.as_ref(),
+                    &paint,
+                    to,
+                    None,
+                );
+            }
+            None => {
+                let mut paint = Paint::default();
+                paint.set_color(Color::BLACK);
+                pixmap.fill_rect(rect, &paint, transform, None);
+            }
+        }
+    }
+    if let Some(r) = redactor {
+        r.patches = used;
+    }
+    if !spotlights.is_empty()
+        && let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height())
+    {
+        let mut pb = PathBuilder::new();
+        for rect in &spotlights {
+            pb.push_rect(*rect);
+        }
+        if let Some(path) = pb.finish() {
+            mask.fill_path(&path, FillRule::Winding, true, transform);
+        }
+        mask.invert();
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(0, 0, 0, SPOTLIGHT_DIM));
+        let whole =
+            tiny_skia::Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32);
+        if let Some(whole) = whole {
+            pixmap.fill_rect(whole, &paint, Transform::identity(), Some(&mask));
+        }
+    }
     for shape in shapes {
         shape.draw_onto(pixmap, transform);
     }
@@ -903,7 +1190,8 @@ pub enum EditCommand {
 /// The editor command a key gives: Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z
 /// redo, Delete and BackSpace remove the selected shape and Escape leaves.
 /// Without Ctrl, `a` `l` `r` `e` `p` `m` pick the arrow, line, rectangle,
-/// ellipse, pen and marker, `f` toggles fill, `c` and Shift+C step the
+/// ellipse, pen and marker, `x` `b` `s` the pixelate, blur and spotlight
+/// boxes, `f` toggles fill, `c` and Shift+C step the
 /// colour, `[` and `]` the width, and `w` cycles widths.
 pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> {
     let tool = |tool| Some(EditCommand::Tool(tool));
@@ -920,6 +1208,9 @@ pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> 
         Keysym::e | Keysym::E => tool(Tool::Ellipse),
         Keysym::p | Keysym::P => tool(Tool::Pen),
         Keysym::m | Keysym::M => tool(Tool::Marker),
+        Keysym::x | Keysym::X => tool(Tool::Pixelate),
+        Keysym::b | Keysym::B => tool(Tool::Blur),
+        Keysym::s | Keysym::S => tool(Tool::Spotlight),
         Keysym::f | Keysym::F => Some(EditCommand::ToggleFill),
         Keysym::C => Some(EditCommand::PrevColor),
         Keysym::c if modifiers.shift => Some(EditCommand::PrevColor),
@@ -1003,6 +1294,8 @@ pub struct Editor {
     floor: u64,
     /// The shapes as last drawn on screen, kept for the next damage rect.
     layer: RefCell<Option<Layer>>,
+    /// The frozen pixels of the crop, which redaction boxes are made from.
+    redactor: RefCell<Option<Redactor>>,
 }
 
 /// Every shape rasterized onto the whole on-screen area of the crop.
@@ -1034,7 +1327,23 @@ impl Editor {
             log: Vec::new(),
             floor: 0,
             layer: RefCell::new(None),
+            redactor: RefCell::new(None),
         }
+    }
+
+    /// The editor making its redaction boxes from `backdrop`, the frozen
+    /// pixels of its crop.
+    pub fn with_backdrop(self, backdrop: Backdrop) -> Self {
+        let (cw, ch) = (self.crop.0.max(1) as f32, self.crop.1.max(1) as f32);
+        let scale = (backdrop.width as f32 / cw, backdrop.height as f32 / ch);
+        *self.redactor.borrow_mut() = Some(Redactor::new(backdrop, scale));
+        self
+    }
+
+    /// The frozen pixels the redaction boxes are made from, if any.
+    #[cfg(test)]
+    pub fn backdrop(&self) -> Option<Backdrop> {
+        self.redactor.borrow().as_ref().map(|r| r.backdrop.clone())
     }
 
     /// The editor drawing in the first of `palette`, cycling through it;
@@ -1128,6 +1437,9 @@ impl Editor {
             Tool::Arrow => Shape::arrow(start, constrain(snap45), color, width),
             Tool::Pen => Shape::pen(stroke(), color, width),
             Tool::Marker => Shape::marker(stroke(), color, width),
+            Tool::Pixelate => Shape::redact(start, constrain(square), Redaction::Pixelate),
+            Tool::Blur => Shape::redact(start, constrain(square), Redaction::Blur),
+            Tool::Spotlight => Shape::redact(start, constrain(square), Redaction::Spotlight),
         }
     }
 
@@ -1463,7 +1775,12 @@ impl Editor {
                 _ => Pixmap::new(w, h)?,
             };
             let (sx, sy) = scale_of(annotations);
-            rasterize(&self.shapes, &mut pixmap, Transform::from_scale(sx, sy));
+            rasterize(
+                &self.shapes,
+                &mut pixmap,
+                Transform::from_scale(sx, sy),
+                self.redactor.borrow_mut().as_mut(),
+            );
             *layer = Some(Layer {
                 revision: self.revision,
                 annotations: *annotations,
@@ -1596,7 +1913,28 @@ pub fn export_annotated(image: &mut image::RgbaImage, shapes: &[Shape], scale: (
     let Some(mut layer) = Pixmap::new(w, h) else {
         return;
     };
-    rasterize(shapes, &mut layer, Transform::from_scale(scale.0, scale.1));
+    // Redaction comes from the captured pixels themselves.
+    let mut redactor = shapes
+        .iter()
+        .any(|s| matches!(s.kind, ShapeKind::Redact { .. }))
+        .then(|| {
+            let pixels = image
+                .pixels()
+                .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
+                .collect();
+            let backdrop = Backdrop {
+                width: w,
+                height: h,
+                pixels,
+            };
+            Redactor::new(backdrop, scale)
+        });
+    rasterize(
+        shapes,
+        &mut layer,
+        Transform::from_scale(scale.0, scale.1),
+        redactor.as_mut(),
+    );
     let out = image.as_mut();
     for (i, &[r, g, b, a]) in layer.data().as_chunks::<4>().0.iter().enumerate() {
         if a == 0 {
@@ -1622,9 +1960,13 @@ mod tests {
     }
 
     #[test]
-    fn each_tool_is_picked_by_the_first_letter_of_its_label() {
+    fn each_tool_is_picked_by_a_letter_of_its_label() {
         for tool in Tool::ALL {
-            let letter = tool.label().chars().next().unwrap().to_ascii_lowercase();
+            let letter = tool.key();
+            assert!(
+                tool.label().to_ascii_lowercase().contains(letter),
+                "{tool:?}"
+            );
             let key = Keysym::new(letter as u32);
             assert_eq!(
                 edit_key(key, KeyModifiers::default()),
@@ -1673,7 +2015,7 @@ mod tests {
         assert!(area < bounds.area() / 4, "{area} of {}", bounds.area());
         // Every pixel the stroke paints lies in a band.
         let mut pixmap = Pixmap::new(200, 300).unwrap();
-        rasterize(&[shape], &mut pixmap, Transform::identity());
+        rasterize(&[shape], &mut pixmap, Transform::identity(), None);
         for (i, px) in pixmap.pixels().iter().enumerate() {
             if px.alpha() > 0 {
                 let (x, y) = (i % 200, i / 200);
@@ -1977,6 +2319,10 @@ mod tests {
             (Keysym::e, Tool::Ellipse),
             (Keysym::p, Tool::Pen),
             (Keysym::m, Tool::Marker),
+            (Keysym::x, Tool::Pixelate),
+            (Keysym::b, Tool::Blur),
+            (Keysym::B, Tool::Blur),
+            (Keysym::s, Tool::Spotlight),
         ] {
             assert_eq!(
                 edit_key(key, none),
@@ -2155,6 +2501,169 @@ mod tests {
         );
     }
 
+    /// A frozen screen with no two neighbours alike and no smooth run a
+    /// blur could leave as it was.
+    fn noisy(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            let mut v = (y * w + x) ^ 0x9e37_79b9;
+            v = v.wrapping_mul(0x85eb_ca6b);
+            v ^= v >> 13;
+            v = v.wrapping_mul(0xc2b2_ae35);
+            v ^= v >> 16;
+            let [_, r, g, b] = v.to_be_bytes();
+            image::Rgba([r, g, b, 255])
+        })
+    }
+
+    #[test]
+    fn an_exported_redaction_keeps_none_of_the_pixels_it_covers() {
+        for style in [Redaction::Pixelate, Redaction::Blur] {
+            for scale in [1, 2] {
+                let frame = noisy(80 * scale, 60 * scale);
+                let mut image = frame.clone();
+                let shape = Shape::redact((10, 8), (35, 25), style);
+                let s = scale as f32;
+                export_annotated(&mut image, &[shape], (s, s));
+                for y in 0..60 * scale {
+                    for x in 0..80 * scale {
+                        let inside = (10 * scale..35 * scale).contains(&x)
+                            && (8 * scale..25 * scale).contains(&y);
+                        let kept = image.get_pixel(x, y) == frame.get_pixel(x, y);
+                        assert_eq!(kept, !inside, "{style:?} ×{scale} at ({x}, {y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_spotlight_dims_everything_outside_its_boxes() {
+        let grey = image::Rgba([200, 200, 200, 255]);
+        let mut image = image::RgbaImage::from_pixel(80, 60, grey);
+        let shapes = [
+            Shape::redact((10, 10), (30, 30), Redaction::Spotlight),
+            Shape::redact((20, 20), (50, 40), Redaction::Spotlight),
+            // Drawn over the dimming, not dimmed by it.
+            Shape::rect((60, 5), (75, 15), 0xff00_ff00, 2).filled(true),
+        ];
+        export_annotated(&mut image, &shapes, (1.0, 1.0));
+        for at in [(15, 15), (25, 25), (45, 35)] {
+            assert_eq!(*image.get_pixel(at.0, at.1), grey, "{at:?}");
+        }
+        for at in [(5, 5), (70, 50), (45, 15)] {
+            let [r, g, b, _] = image.get_pixel(at.0, at.1).0;
+            assert!(r < 120 && r == g && g == b, "{at:?}: {r} {g} {b}");
+        }
+        assert_eq!(image.get_pixel(67, 10).0, [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn a_spotlight_repaints_the_whole_crop() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Spotlight));
+        let revision = editor.revision();
+        draw(&mut editor, (10, 10), (60, 40));
+        let damage = editor.damage_since(revision).unwrap();
+        assert!(inside(&damage, (0, 0)) && inside(&damage, (399, 299)));
+    }
+
+    #[test]
+    fn redactions_on_screen_equal_the_export() {
+        let frame = noisy(120, 90);
+        let crop = image::imageops::crop_imm(&frame, 20, 30, 60, 40).to_image();
+        let backdrop = Backdrop {
+            width: 60,
+            height: 40,
+            pixels: crop
+                .pixels()
+                .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
+                .collect(),
+        };
+        let mut editor = Editor::new((60, 40), 6).with_backdrop(backdrop);
+        editor.shapes.extend([
+            Shape::redact((2, 2), (30, 20), Redaction::Pixelate),
+            Shape::redact((28, 15), (58, 38), Redaction::Blur),
+            Shape::redact((5, 5), (40, 35), Redaction::Spotlight),
+            Shape::rect((10, 25), (50, 35), RED, 3),
+        ]);
+        let crop_rect = Rect::new(20, 30, 80, 70);
+        let annotations = Annotations {
+            rect: crop_rect,
+            crop: (60, 40),
+            revision: editor.revision(),
+        };
+        let mut overlay = vec![0u32; 120 * 90];
+        editor.draw(
+            &mut overlay,
+            120,
+            90,
+            &annotations,
+            Rect::new(0, 0, 120, 90),
+            0,
+        );
+        let mut exported = crop.clone();
+        export_annotated(&mut exported, editor.shapes(), (1.0, 1.0));
+        for y in 0..40 {
+            for x in 0..60 {
+                let under = frame.get_pixel(20 + x, 30 + y).0;
+                let over = overlay[(30 + y as usize) * 120 + 20 + x as usize];
+                let [_, r, g, b] =
+                    render::blend_over(over, [under[0], under[1], under[2]]).to_be_bytes();
+                assert_eq!(exported.get_pixel(x, y).0, [r, g, b, 255], "({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_backdrop_a_redaction_shows_opaque() {
+        let editor = {
+            let mut e = Editor::new((60, 40), 6);
+            e.shapes
+                .push(Shape::redact((2, 2), (30, 20), Redaction::Blur));
+            e
+        };
+        let annotations = Annotations {
+            rect: Rect::new(0, 0, 60, 40),
+            crop: (60, 40),
+            revision: editor.revision(),
+        };
+        let mut overlay = vec![0u32; 60 * 40];
+        editor.draw(
+            &mut overlay,
+            60,
+            40,
+            &annotations,
+            Rect::new(0, 0, 60, 40),
+            0,
+        );
+        assert_eq!(overlay[10 * 60 + 10] >> 24, 0xff);
+    }
+
+    #[test]
+    fn a_redaction_box_moves_and_resizes_like_a_rect() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Pixelate));
+        draw(&mut editor, (10, 10), (60, 40));
+        assert_eq!(
+            editor.shapes(),
+            [Shape::redact((10, 10), (60, 40), Redaction::Pixelate)]
+        );
+        // Grabbed anywhere inside, as it covers what it hides.
+        assert_eq!(editor.shape_at((35, 25)), Some(0));
+        editor.press((35, 25));
+        editor.release((45, 30));
+        assert_eq!(
+            editor.shapes(),
+            [Shape::redact((20, 15), (70, 45), Redaction::Pixelate)]
+        );
+        editor.press((70, 45));
+        editor.release((90, 60));
+        assert_eq!(
+            editor.shapes(),
+            [Shape::redact((20, 15), (90, 60), Redaction::Pixelate)]
+        );
+    }
+
     #[test]
     fn export_scales_shapes_onto_a_larger_image() {
         let shape = Shape::rect((10, 10), (30, 20), 0xff00_00ff, 2);
@@ -2222,7 +2731,7 @@ mod tests {
     /// Every pixel `shapes` paint on a `w` × `h` canvas.
     fn painted(shapes: &[Shape], w: u32, h: u32) -> Vec<(usize, usize, u8)> {
         let mut pixmap = Pixmap::new(w, h).unwrap();
-        rasterize(shapes, &mut pixmap, Transform::identity());
+        rasterize(shapes, &mut pixmap, Transform::identity(), None);
         pixmap
             .pixels()
             .iter()
