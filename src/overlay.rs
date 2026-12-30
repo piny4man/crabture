@@ -783,6 +783,8 @@ struct ToolbarCache {
     editing: Option<editor::Tools>,
     lw: usize,
     lh: usize,
+    /// Where the toolbar sits, out of the way of the selection.
+    dock: render::Dock,
     pixmap: tiny_skia::Pixmap,
     ox: i32,
     oy: i32,
@@ -1502,12 +1504,34 @@ impl OutputOverlay {
         appearance: &Appearance,
         editing: Option<editor::Tools>,
     ) -> Vec<render::ToolButton> {
+        self.docked_toolbar(preferences, appearance, editing).0
+    }
+
+    /// The toolbar moved out of the way of the area selection, and where it
+    /// went.
+    fn docked_toolbar(
+        &self,
+        preferences: GraphicalPreferences,
+        appearance: &Appearance,
+        editing: Option<editor::Tools>,
+    ) -> (Vec<render::ToolButton>, render::Dock) {
         let (lw, lh) = (self.surface_w as usize, self.surface_h as usize);
-        if let Some(tools) = editing {
+        let row = if let Some(tools) = editing {
             render::editor_toolbar_layout(lw, lh, appearance, tools)
         } else {
             render::toolbar_layout(lw, lh, preferences, self.frame_cursor, appearance)
-        }
+        };
+        render::dock(row, lw, lh, self.logical_selection(preferences))
+    }
+
+    /// The selection as drawn in Area mode, in logical surface pixels.
+    fn logical_selection(&self, preferences: GraphicalPreferences) -> Option<(f32, f32, f32, f32)> {
+        toolbar_avoid(
+            preferences.mode,
+            drawn_selection_rect(self.start, self.current, self.selection),
+            self.grid,
+            (self.surface_w, self.surface_h),
+        )
     }
 
     /// Recompute which window the pointer is over (window mode).  The pointer is
@@ -2099,6 +2123,9 @@ impl OutputOverlay {
         // plain window-target / area-drag motion.  Layout is in logical
         // coordinates so it stays in sync with the pointer hit-test; the
         // renderer scales it to the physical buffer resolution.
+        // Laying out is cheap next to rasterizing: it says where the toolbar
+        // goes, which a selection moving under it changes.
+        let (layout, dock) = self.docked_toolbar(preferences, appearance, editing.toolbar);
         let cache_hit = self.toolbar_cache.as_ref().is_some_and(|c| {
             c.prefs == preferences
                 && c.colors == colors
@@ -2108,9 +2135,9 @@ impl OutputOverlay {
                 && c.editing == editing.toolbar
                 && c.lw == lw
                 && c.lh == lh
+                && c.dock == dock
         });
         if !cache_hit {
-            let layout = self.toolbar_layout(preferences, appearance, editing.toolbar);
             self.toolbar_generation += 1;
             let generation = self.toolbar_generation;
             self.toolbar_cache = render::render_toolbar(
@@ -2129,6 +2156,7 @@ impl OutputOverlay {
                 editing: editing.toolbar,
                 lw,
                 lh,
+                dock,
                 pixmap,
                 ox,
                 oy,
@@ -2412,6 +2440,21 @@ pub(crate) fn drawn_selection_rect(
     } else {
         selection
     }
+}
+
+/// What the toolbar keeps clear of: in Area mode, the drawn selection on the
+/// selection `grid`, as logical `(x, y, w, h)` on a `surface`-sized output.
+fn toolbar_avoid(
+    mode: CaptureMode,
+    drawn: Option<SelectionRect>,
+    grid: (u32, u32),
+    surface: (u32, u32),
+) -> Option<(f32, f32, f32, f32)> {
+    if mode != CaptureMode::Area {
+        return None;
+    }
+    let (x, y, w, h) = selection::map_rect(drawn?, grid, surface);
+    Some((x as f32, y as f32, w as f32, h as f32))
 }
 
 /// The frame pixel under a logical `pointer` on a `surface`-sized output
@@ -4267,6 +4310,24 @@ mod tests {
         assert_eq!(editor_tolerance(3840, 1920), 16);
         assert_eq!(editor_tolerance(2880, 1920), 12);
         assert_eq!(editor_tolerance(0, 0), 8);
+    }
+
+    #[test]
+    fn the_toolbar_keeps_clear_of_the_area_selection_in_logical_pixels() {
+        // A frozen frame twice the surface: the grid is physical.
+        let drawn = Some((200, 1000, 800, 100));
+        assert_eq!(
+            toolbar_avoid(CaptureMode::Area, drawn, (3840, 2160), (1920, 1080)),
+            Some((100.0, 500.0, 400.0, 50.0))
+        );
+        assert_eq!(
+            toolbar_avoid(CaptureMode::Window, drawn, (3840, 2160), (1920, 1080)),
+            None
+        );
+        assert_eq!(
+            toolbar_avoid(CaptureMode::Area, None, (3840, 2160), (1920, 1080)),
+            None
+        );
     }
 
     #[test]
