@@ -1553,14 +1553,17 @@ mod tests {
         ]);
         assert_eq!(commands, expected);
         let groups: Vec<_> = layout.iter().map(|b| b.group).collect();
-        assert_eq!(groups, [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]);
+        assert_eq!(
+            groups,
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+        );
         // Laid out left to right with a wider gap between groups.
         let gap = |i: usize| layout[i + 1].rect.0 - (layout[i].rect.0 + layout[i].rect.2);
         assert_eq!(gap(0), BTN_GAP);
-        assert_eq!(gap(5), GROUP_GAP);
-        assert_eq!(gap(8), GROUP_GAP);
-        assert_eq!(gap(11), GROUP_GAP);
-        assert_eq!(gap(14), GROUP_GAP);
+        assert_eq!(gap(7), GROUP_GAP);
+        assert_eq!(gap(10), GROUP_GAP);
+        assert_eq!(gap(13), GROUP_GAP);
+        assert_eq!(gap(16), GROUP_GAP);
         // Only the current tool is active; the settings show what is set.
         let active: Vec<_> = layout
             .iter()
@@ -1572,7 +1575,7 @@ mod tests {
             [SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse))]
         );
         assert!(matches!(
-            layout[9].kind,
+            layout[11].kind,
             ToolKind::Swatch {
                 color: 0xff34_c759,
                 ..
@@ -1582,8 +1585,8 @@ mod tests {
             ToolKind::Chip { value, .. } => value.clone(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(value(10), "On");
-        assert_eq!(value(11), "6 px");
+        assert_eq!(value(12), "On");
+        assert_eq!(value(13), "6 px");
         assert!(render_toolbar(&layout, prefs(), &appearance(), 1, None).is_some());
         // It fits a 1280 px wide screen.
         let narrow = editor_toolbar_layout(1280, 800, &appearance(), tools);

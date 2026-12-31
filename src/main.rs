@@ -20,6 +20,7 @@ use xcap::{Monitor, Window};
 mod appearance;
 mod editor;
 mod frame;
+mod lettering;
 mod loupe;
 mod open;
 mod overlay;

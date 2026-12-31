@@ -18,7 +18,7 @@ use crate::editor::Editor;
 use crate::open::WindowRect;
 use crate::perf;
 use crate::scene::{self, Rect, Scene};
-use crate::selection::{self, KeyModifiers, LastRegion};
+use crate::selection::{KeyModifiers, LastRegion};
 use crate::session::GraphicalPreferences;
 use crate::{LogicalOutput, OutputSnapshot};
 use anyhow::{Context, Result, bail};
@@ -349,8 +349,7 @@ impl X11 {
                     Event::KeyPress(e) => {
                         let state = u16::from(e.state);
                         let keysym = keyboard.keysym(e.detail, state);
-                        // Only the arrows repeat: they nudge the selection.
-                        if released != Some((e.detail, e.time)) || selection::is_arrow(keysym) {
+                        if released != Some((e.detail, e.time)) || ui.repeats(keysym) {
                             ui.set_modifiers(key_modifiers(state));
                             ui.key_pressed(keysym);
                         }
