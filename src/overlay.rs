@@ -1398,7 +1398,12 @@ impl OverlayState {
                 }
             }
             SessionCommand::Edit(editor::EditCommand::Back) => {
-                if self.editor.take().is_some() {
+                // An open swatch popover closes first.
+                if let Some((_, editor)) = &mut self.editor
+                    && editor.apply(editor::EditCommand::Back)
+                {
+                    self.redraw_all(qh);
+                } else if self.editor.take().is_some() {
                     for ov in &mut self.overlays {
                         ov.hovered_button = None;
                     }
@@ -1410,6 +1415,9 @@ impl OverlayState {
                 if let Some((_, editor)) = &mut self.editor
                     && editor.apply(command)
                 {
+                    if let Some(color) = editor.take_copied() {
+                        crate::copy_picked_color(color);
+                    }
                     self.redraw_all(qh);
                 }
             }
@@ -3076,6 +3084,12 @@ impl PointerHandler for OverlayState {
                     if ov.guides(preferences, hud_active, 0) != before {
                         pending_redraw[other] = true;
                     }
+                }
+                // Where the eyedropper picks.
+                if let Some(point) = self.editor_point(idx, (lx, ly))
+                    && let Some((_, editor)) = &mut self.editor
+                {
+                    editor.hover(point);
                 }
             }
 

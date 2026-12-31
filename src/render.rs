@@ -11,12 +11,14 @@
 //! canvas.
 
 use crate::appearance::Appearance;
-use crate::editor::{EditCommand, Redaction, Strengths, Tool, Tools};
+use crate::editor::{EditCommand, Redaction, Strengths, Swatches, Tool, Tools};
 use crate::scene::Rect;
 use crate::session::SessionCommand;
 use crate::session::{CaptureMode, GraphicalPreferences, OutputDestination, SaveLocationChoice};
 use ab_glyph::{Font, FontVec, ScaleFont, point};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, PremultipliedColorU8, Transform,
+};
 
 // ---------------------------------------------------------------------------
 // Geometry (logical units; multiplied by `scale` at render time)
@@ -89,6 +91,9 @@ enum ToolKind {
     Tool { label: &'static str, active: bool },
     /// The editor's stroke colour, as a dot.
     Swatch { color: u32, shortcut: char },
+    /// A colour of the swatch popover, on the selected pill when it is the
+    /// one drawing.
+    Colour { color: u32, active: bool },
     /// The strength of the redaction style it names, from `min` to `max`
     /// along a track that starts `track.0` into the button and is `track.1`
     /// wide.
@@ -423,7 +428,7 @@ pub fn editor_toolbar_layout(
         },
         swatch_width(font, 'C'),
         2,
-        SessionCommand::Edit(EditCommand::NextColor),
+        SessionCommand::Edit(EditCommand::TogglePalette),
     ));
     let fill = if tools.fill { "On" } else { "Off" };
     specs.push(chip("Fill", fill.into(), 'F', EditCommand::ToggleFill));
@@ -452,7 +457,53 @@ pub fn editor_toolbar_layout(
         SessionCommand::Edit(EditCommand::Back),
     );
     specs.extend([done, back].map(|(kind, w, _, command)| (kind, w, 4, command)));
-    place(specs, surface_w, surface_h)
+    let row = place(specs, surface_w, surface_h);
+    match tools.swatches {
+        Some(swatches) => with_popover(row, &swatches, tools.color, surface_w, surface_h),
+        None => row,
+    }
+}
+
+/// `row` with the swatch popover's colours on a row of their own above it,
+/// ahead of its buttons: the theme's, then those used last.
+fn with_popover(
+    row: Vec<ToolButton>,
+    swatches: &Swatches,
+    current: u32,
+    surface_w: usize,
+    surface_h: usize,
+) -> Vec<ToolButton> {
+    let colour = |group| {
+        move |&color: &u32| {
+            (
+                ToolKind::Colour {
+                    color,
+                    active: color == current,
+                },
+                BTN_H,
+                group,
+                SessionCommand::Edit(EditCommand::SetColor(color)),
+            )
+        }
+    };
+    let specs: Vec<Spec> = swatches
+        .theme()
+        .iter()
+        .map(colour(5))
+        .chain(swatches.recent().iter().map(colour(6)))
+        .collect();
+    let mut popover = place(specs, surface_w, surface_h);
+    let top = row.iter().map(|b| b.rect.1).fold(f32::MAX, f32::min);
+    let bottom = popover
+        .iter()
+        .map(|b| b.rect.1 + b.rect.3)
+        .fold(f32::MIN, f32::max);
+    let lift = bottom - (top - GROUP_GAP);
+    for button in &mut popover {
+        button.rect.1 -= lift;
+    }
+    popover.extend(row);
+    popover
 }
 
 /// Lay `specs` out left to right, centred along the bottom of the surface.
@@ -749,6 +800,71 @@ fn fill_round_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: (
     }
 }
 
+/// How much of the pixel span `[p, p + 1)` lies in `[from, to)`.
+fn span_coverage(p: f32, from: f32, to: f32) -> f32 {
+    ((p + 1.0).min(to) - p.max(from)).clamp(0.0, 1.0)
+}
+
+/// [`fill_round_rect`] onto pixels still clear, as a panel's background is:
+/// each row's middle is one span of a single colour, and only the pixels
+/// of the edges and corners are worked out one by one.  Much quicker than
+/// filling the path, which matters for a panel across a 4K screen.
+#[allow(clippy::too_many_arguments)]
+fn fill_panel(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, c: (u8, u8, u8, u8)) {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let (pw, ph) = (pm.width() as i64, pm.height() as i64);
+    let a = f32::from(c.3) / 255.0;
+    let shade = |cov: f32| {
+        let k = a * cov;
+        let channel = |v: u8| (f32::from(v) * k + 0.5) as u8;
+        PremultipliedColorU8::from_rgba(
+            channel(c.0),
+            channel(c.1),
+            channel(c.2),
+            (255.0 * k + 0.5) as u8,
+        )
+        .expect("premultiplied")
+    };
+    let solid = shade(1.0);
+    let coverage = |px: f32, py: f32, cy: f32| {
+        let cx = span_coverage(px, x, x + w);
+        let (mx, my) = (px + 0.5, py + 0.5);
+        let dx = mx - mx.clamp(x + r, x + w - r);
+        let dy = my - my.clamp(y + r, y + h - r);
+        let corner = if dx != 0.0 && dy != 0.0 {
+            (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        (cx * cy).min(corner)
+    };
+    let row_from = (y.floor() as i64).max(0);
+    let row_to = ((y + h).ceil() as i64).min(ph);
+    let col_from = (x.floor() as i64).max(0);
+    let col_to = ((x + w).ceil() as i64).min(pw);
+    // The columns whose pixels lie wholly between the corners.
+    let mid_from = ((x + r).ceil() as i64).clamp(col_from, col_to);
+    let mid_to = ((x + w - r).floor() as i64).clamp(mid_from, col_to);
+    let width = pw as usize;
+    let pixels = pm.pixels_mut();
+    for row in row_from..row_to {
+        let py = row as f32;
+        let cy = span_coverage(py, y, y + h);
+        let line = &mut pixels[row as usize * width..][..width];
+        for col in (col_from..mid_from).chain(mid_to..col_to) {
+            let cov = coverage(col as f32, py, cy);
+            if cov > 0.0 {
+                line[col as usize] = shade(cov);
+            }
+        }
+        if mid_from < mid_to {
+            let cov = coverage(mid_from as f32, py, cy);
+            let fill = if cov >= 1.0 { solid } else { shade(cov) };
+            line[mid_from as usize..mid_to as usize].fill(fill);
+        }
+    }
+}
+
 fn fill_rect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, c: (u8, u8, u8, u8)) {
     if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, w, h) {
         pm.fill_rect(rect, &solid_paint(c), Transform::identity(), None);
@@ -921,41 +1037,54 @@ pub fn render_toolbar(
 
     let colors = &appearance.colors;
 
-    // Panel background + hairline border.
-    fill_round_rect(
-        &mut pm,
-        lx(panel_x),
-        ly(panel_y),
-        panel_w * scale,
-        panel_h * scale,
-        PANEL_RADIUS * scale,
-        colors.panel_fill,
-    );
-    if let Some(path) = round_rect_path(
-        lx(panel_x) + 0.5 * scale,
-        ly(panel_y) + 0.5 * scale,
-        panel_w * scale - scale,
-        panel_h * scale - scale,
-        PANEL_RADIUS * scale,
-    ) {
-        let stroke = tiny_skia::Stroke {
-            width: scale,
-            ..Default::default()
-        };
-        pm.stroke_path(
-            &path,
-            &solid_paint(colors.panel_border),
-            &stroke,
-            Transform::identity(),
-            None,
+    // Panel background + hairline border: the swatch popover's colours on a
+    // panel of their own, apart from the rest.
+    let popover = layout
+        .iter()
+        .take_while(|b| matches!(b.kind, ToolKind::Colour { .. }))
+        .count();
+    let (colours, rest) = layout.split_at(popover);
+    for block in [colours, rest] {
+        if block.is_empty() {
+            continue;
+        }
+        let (x, y, w, h) = panel_rect(block);
+        fill_panel(
+            &mut pm,
+            lx(x),
+            ly(y),
+            w * scale,
+            h * scale,
+            PANEL_RADIUS * scale,
+            colors.panel_fill,
         );
+        if let Some(path) = round_rect_path(
+            lx(x) + 0.5 * scale,
+            ly(y) + 0.5 * scale,
+            w * scale - scale,
+            h * scale - scale,
+            PANEL_RADIUS * scale,
+        ) {
+            let stroke = tiny_skia::Stroke {
+                width: scale,
+                ..Default::default()
+            };
+            pm.stroke_path(
+                &path,
+                &solid_paint(colors.panel_border),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
     }
 
     // Group separators (at the midpoint of each group-boundary gap): upright
     // between the buttons of a row, across the panel between rows and
     // between the buttons of a column.
-    for pair in layout.windows(2) {
-        if pair[0].group != pair[1].group {
+    for (i, pair) in layout.windows(2).enumerate() {
+        // The two panels need no line between them.
+        if pair[0].group != pair[1].group && i + 1 != popover {
             let (a, b) = (pair[0].rect, pair[1].rect);
             if a.1 == b.1 {
                 let sep_x = lx((a.0 + a.2 + b.0) / 2.0);
@@ -1029,7 +1158,7 @@ fn render_button(
     // wash otherwise.
     let active_mode = match button.kind {
         ToolKind::Mode { mode, .. } => mode == prefs.mode,
-        ToolKind::Tool { active, .. } => active,
+        ToolKind::Tool { active, .. } | ToolKind::Colour { active, .. } => active,
         _ => false,
     };
     let accent_action = matches!(button.kind, ToolKind::Action { accent: true, .. });
@@ -1211,6 +1340,22 @@ fn render_button(
                 &format!("{value} px"),
                 VAL_PX * scale,
                 colors.text,
+            );
+        }
+        ToolKind::Colour { color, .. } => {
+            let d = SWATCH_DOT * scale;
+            let (dot_x, dot_y) = (px + (pw - d) / 2.0, py + (ph - d) / 2.0);
+            let [a, r, g, b] = color.to_be_bytes();
+            fill_round_rect(pm, dot_x, dot_y, d, d, d / 2.0, colors.text_muted);
+            let inset = scale.max(1.0);
+            fill_round_rect(
+                pm,
+                dot_x + inset,
+                dot_y + inset,
+                d - 2.0 * inset,
+                d - 2.0 * inset,
+                d / 2.0 - inset,
+                (r, g, b, a),
             );
         }
         ToolKind::Swatch { color, shortcut } => {
@@ -1542,7 +1687,7 @@ mod tests {
             .collect();
         // Drawing ellipses there is no strength to set.
         expected.extend([
-            SessionCommand::Edit(EditCommand::NextColor),
+            SessionCommand::Edit(EditCommand::TogglePalette),
             SessionCommand::Edit(EditCommand::ToggleFill),
             SessionCommand::Edit(EditCommand::CycleWidth),
             SessionCommand::Edit(EditCommand::Undo),
@@ -1595,6 +1740,154 @@ mod tests {
             narrow[0].rect.0 > 0.0 && last.0 + last.2 < 1280.0,
             "{last:?}"
         );
+    }
+
+    #[test]
+    fn a_panel_fills_as_its_rounded_path_does() {
+        let c = (32, 32, 36, 236);
+        for (x, y, w, h, r) in [
+            (0.0, 0.0, 300.0, 90.0, 24.0),
+            (3.5, 2.25, 120.6, 40.3, 12.0),
+            (10.0, 10.0, 30.0, 30.0, 40.0),
+        ] {
+            let mut path = Pixmap::new(320, 100).unwrap();
+            let mut fast = path.clone();
+            fill_round_rect(&mut path, x, y, w, h, r, c);
+            fill_panel(&mut fast, x, y, w, h, r, c);
+            let worst = path
+                .pixels()
+                .iter()
+                .zip(fast.pixels())
+                .map(|(a, b)| a.alpha().abs_diff(b.alpha()))
+                .max()
+                .unwrap();
+            assert!(worst <= 48, "{worst} at {x} {y} {w} {h} {r}");
+            let alpha = |pm: &Pixmap| {
+                pm.pixels()
+                    .iter()
+                    .map(|p| u64::from(p.alpha()))
+                    .sum::<u64>()
+            };
+            let (a, b) = (alpha(&path), alpha(&fast));
+            assert!(a.abs_diff(b) * 100 < a, "{a} vs {b}");
+        }
+    }
+
+    /// The editor row with the swatch popover open on `theme` and `recent`.
+    fn popover(color: u32, theme: &[u32], recent: &[u32]) -> Vec<ToolButton> {
+        use crate::editor::{Swatches, Tools};
+        let tools = Tools {
+            color,
+            swatches: Some(Swatches::new(theme, recent)),
+            ..Tools::default()
+        };
+        editor_toolbar_layout(1920, 1080, &appearance(), tools)
+    }
+
+    #[test]
+    fn the_swatch_popover_offers_the_theme_then_the_recent_colours() {
+        use crate::editor::EditCommand;
+        let (a, b, c) = (0xffff_3b30, 0xff0a_84ff, 0xff12_3456);
+        let layout = popover(b, &[a, b], &[c]);
+        let colours: Vec<_> = layout
+            .iter()
+            .take_while(|b| matches!(b.kind, ToolKind::Colour { .. }))
+            .collect();
+        let commands: Vec<_> = colours.iter().map(|b| b.command.clone()).collect();
+        let set = |c| SessionCommand::Edit(EditCommand::SetColor(c));
+        assert_eq!(commands, [set(a), set(b), set(c)]);
+        // The recent colours are a group of their own.
+        let groups: Vec<_> = colours.iter().map(|b| b.group).collect();
+        assert_eq!(groups[0], groups[1]);
+        assert_ne!(groups[1], groups[2]);
+        // Only the colour drawing is marked.
+        let active: Vec<_> = colours
+            .iter()
+            .map(|b| matches!(b.kind, ToolKind::Colour { active: true, .. }))
+            .collect();
+        assert_eq!(active, [false, true, false]);
+        // A row of its own above the toolbar, on the surface.
+        let rest = &layout[colours.len()..];
+        let top = rest.iter().map(|b| b.rect.1).fold(f32::MAX, f32::min);
+        let y = colours[0].rect.1;
+        assert!(colours.iter().all(|b| b.rect.1 == y && y + b.rect.3 < top));
+        assert!(y > 0.0 && colours[0].rect.0 > 0.0);
+        // The rest of the row is as it was.
+        let closed = editor_toolbar_layout(
+            1920,
+            1080,
+            &appearance(),
+            crate::editor::Tools {
+                color: b,
+                ..crate::editor::Tools::default()
+            },
+        );
+        assert_eq!(rest.len(), closed.len());
+        // With nothing used yet only the theme shows.
+        assert_eq!(
+            popover(a, &[a, b], &[])
+                .iter()
+                .filter(|b| matches!(b.kind, ToolKind::Colour { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_swatch_popover_draws_each_colour() {
+        let (a, c) = (0xffff_3b30, 0xff12_3456);
+        let layout = popover(a, &[a], &[c]);
+        let (pm, ox, oy) = render_toolbar(&layout, prefs(), &appearance(), 1, None).unwrap();
+        for (button, colour) in layout.iter().zip([a, c]) {
+            let (x, y, w, h) = button.rect;
+            let (px, py) = ((x + w / 2.0) as i32 - ox, (y + h / 2.0) as i32 - oy);
+            let p = pm.pixel(px as u32, py as u32).unwrap();
+            let [_, r, g, b] = colour.to_be_bytes();
+            assert_eq!((p.red(), p.green(), p.blue()), (r, g, b), "{colour:08x}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a budget: run with --release -- --ignored"]
+    fn opening_the_swatch_popover_fits_its_budget() {
+        let theme = [
+            0xff0a_84ff,
+            0xffff_3b30,
+            0xffff_cc00,
+            0xff34_c759,
+            0xffff_ffff,
+            0xff00_0000,
+        ];
+        let recent = [
+            0xff12_3456,
+            0xff65_4321,
+            0xff11_2233,
+            0xff44_5566,
+            0xff77_8899,
+        ];
+        let appearance = appearance();
+        let mut times = Vec::new();
+        for _ in 0..200 {
+            let start = std::time::Instant::now();
+            let tools = crate::editor::Tools {
+                swatches: std::env::var("CLOSED")
+                    .is_err()
+                    .then(|| crate::editor::Swatches::new(&theme, &recent)),
+                ..crate::editor::Tools::default()
+            };
+            let layout = editor_toolbar_layout(3840, 2160, &appearance, tools);
+            let mid = start.elapsed();
+            let toolbar = render_toolbar(&layout, prefs(), &appearance, 2, None);
+            if std::env::var("SPLIT").is_ok() {
+                eprintln!("layout {mid:?}");
+            }
+            times.push(start.elapsed());
+            assert!(toolbar.is_some());
+        }
+        times.sort();
+        let p95 = times[times.len() * 95 / 100];
+        eprintln!("swatch popover p95: {p95:?}");
+        assert!(p95 <= std::time::Duration::from_millis(2), "took {p95:?}");
     }
 
     fn cursor_chip(prefs: GraphicalPreferences, frame_cursor: bool) -> (String, SessionCommand) {

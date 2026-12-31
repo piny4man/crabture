@@ -1859,6 +1859,15 @@ fn copy_text_to_clipboard(text: &str) -> Result<()> {
     spawn_clipboard_daemon(tmp)
 }
 
+/// Shift+I in the editor: the picked colour's hex goes to the clipboard
+/// while the editor stays open.  A failure is only reported: the pick
+/// itself has been made.
+fn copy_picked_color(color: u32) {
+    if let Err(err) = copy_text_to_clipboard(&loupe::hex(color)) {
+        eprintln!("crabture: could not copy {}: {err:#}", loupe::hex(color));
+    }
+}
+
 fn spawn_clipboard_daemon(tmp: PathBuf) -> Result<()> {
     let command = clipboard_daemon_command(
         env::current_exe().context("could not find own executable")?,
