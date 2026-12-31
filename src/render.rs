@@ -11,7 +11,7 @@
 //! canvas.
 
 use crate::appearance::Appearance;
-use crate::editor::{EditCommand, Tool, Tools};
+use crate::editor::{EditCommand, Redaction, Strengths, Tool, Tools};
 use crate::scene::Rect;
 use crate::session::SessionCommand;
 use crate::session::{CaptureMode, GraphicalPreferences, OutputDestination, SaveLocationChoice};
@@ -89,6 +89,16 @@ enum ToolKind {
     Tool { label: &'static str, active: bool },
     /// The editor's stroke colour, as a dot.
     Swatch { color: u32, shortcut: char },
+    /// The strength of the redaction style it names, from `min` to `max`
+    /// along a track that starts `track.0` into the button and is `track.1`
+    /// wide.
+    Slider {
+        label: &'static str,
+        value: u32,
+        min: u32,
+        max: u32,
+        track: (f32, f32),
+    },
 }
 
 /// The key hint drawn after an action label.
@@ -177,6 +187,46 @@ fn tool_width(font: &FontVec, label: &str) -> f32 {
 
 /// The diameter of the colour dot on the editor's Color button.
 const SWATCH_DOT: f32 = 14.0;
+
+/// The strength slider's track length, its height and its knob's diameter.
+const TRACK_W: f32 = 88.0;
+const TRACK_H: f32 = 4.0;
+const KNOB: f32 = 12.0;
+
+/// The label the strength slider shows for `style`.
+fn redaction_label(style: Redaction) -> &'static str {
+    match style {
+        Redaction::Pixelate => "Pixelate",
+        Redaction::Blur => "Blur",
+        Redaction::Spotlight => "Spotlight",
+    }
+}
+
+/// The strength slider for `style` at `strengths`: wide enough for either
+/// style's label and its widest value, so dragging it moves nothing else.
+fn slider_spec(font: &FontVec, style: Redaction, strengths: Strengths) -> Spec {
+    let label_w = [Redaction::Pixelate, Redaction::Blur]
+        .map(|s| text_width(font, redaction_label(s), CAT_PX))
+        .into_iter()
+        .fold(0.0, f32::max);
+    let value_w = text_width(font, "48 px", VAL_PX);
+    let track_x = BTN_PAD_X + label_w + CAT_VAL_GAP + KNOB / 2.0;
+    let w = track_x + TRACK_W + KNOB / 2.0 + CAT_VAL_GAP + value_w + BTN_PAD_X;
+    let range = Strengths::range(style);
+    let value = strengths.get(style);
+    (
+        ToolKind::Slider {
+            label: redaction_label(style),
+            value,
+            min: *range.start(),
+            max: *range.end(),
+            track: (track_x, TRACK_W),
+        },
+        w,
+        1,
+        SessionCommand::Edit(EditCommand::Strength(value)),
+    )
+}
 
 fn swatch_width(font: &FontVec, shortcut: char) -> f32 {
     BTN_PAD_X
@@ -354,6 +404,9 @@ pub fn editor_toolbar_layout(
             )
         })
         .collect();
+    if let Some(style) = tools.redaction {
+        specs.push(slider_spec(font, style, tools.strengths));
+    }
     let chip = |category, value: String, shortcut, command| {
         let w = chip_width(font, category, &value, shortcut);
         let kind = ToolKind::Chip {
@@ -625,6 +678,31 @@ pub fn button_at(layout: &[ToolButton], x: f64, y: f64) -> Option<usize> {
         let (bx, by, bw, bh) = b.rect;
         x >= bx && x < bx + bw && y >= by && y < by + bh
     })
+}
+
+/// What a click at the logical point does: the strength under it on the
+/// slider, else the command of the button it is on.
+pub fn command_at(layout: &[ToolButton], x: f64, y: f64) -> Option<SessionCommand> {
+    let button = &layout[button_at(layout, x, y)?];
+    Some(strength_at(button, x).unwrap_or_else(|| button.command.clone()))
+}
+
+/// The strength the slider would take with the pointer at logical `x`,
+/// held at either end past the track: for a drag that began on it.
+pub fn slider_command(layout: &[ToolButton], x: f64) -> Option<SessionCommand> {
+    layout.iter().find_map(|b| strength_at(b, x))
+}
+
+fn strength_at(button: &ToolButton, x: f64) -> Option<SessionCommand> {
+    let ToolKind::Slider {
+        min, max, track, ..
+    } = button.kind
+    else {
+        return None;
+    };
+    let t = ((x as f32 - button.rect.0 - track.0) / track.1).clamp(0.0, 1.0);
+    let value = min + (t * (max - min) as f32).round() as u32;
+    Some(SessionCommand::Edit(EditCommand::Strength(value)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,6 +1157,62 @@ fn render_button(
                 label_color,
             );
         }
+        ToolKind::Slider {
+            label,
+            value,
+            min,
+            max,
+            track,
+        } => {
+            draw_text(
+                pm,
+                font,
+                px + BTN_PAD_X * scale,
+                baseline,
+                label,
+                CAT_PX * scale,
+                colors.text_muted,
+            );
+            let (tx, tw) = (px + track.0 * scale, track.1 * scale);
+            let cy = py + ph / 2.0;
+            let th = TRACK_H * scale;
+            let (r, g, b, a) = colors.text_muted;
+            fill_round_rect(pm, tx, cy - th / 2.0, tw, th, th / 2.0, (r, g, b, a / 2));
+            let t = if max > min {
+                (value - min) as f32 / (max - min) as f32
+            } else {
+                0.0
+            };
+            let knob_x = tx + t * tw;
+            fill_round_rect(
+                pm,
+                tx,
+                cy - th / 2.0,
+                knob_x - tx,
+                th,
+                th / 2.0,
+                colors.accent,
+            );
+            let d = KNOB * scale;
+            fill_round_rect(
+                pm,
+                knob_x - d / 2.0,
+                cy - d / 2.0,
+                d,
+                d,
+                d / 2.0,
+                colors.text,
+            );
+            draw_text(
+                pm,
+                font,
+                tx + tw + (KNOB / 2.0 + CAT_VAL_GAP) * scale,
+                baseline,
+                &format!("{value} px"),
+                VAL_PX * scale,
+                colors.text,
+            );
+        }
         ToolKind::Swatch { color, shortcut } => {
             let dot_x = px + BTN_PAD_X * scale;
             let d = SWATCH_DOT * scale;
@@ -1296,6 +1430,100 @@ mod tests {
         assert!(layout.iter().all(|b| b.command != SessionCommand::Annotate));
     }
 
+    /// The editor row at `tools`, and its strength slider.
+    fn slider(tools: crate::editor::Tools) -> (Vec<ToolButton>, ToolButton) {
+        let layout = editor_toolbar_layout(1920, 1080, &appearance(), tools);
+        let slider = layout
+            .iter()
+            .find(|b| matches!(b.kind, ToolKind::Slider { .. }))
+            .cloned()
+            .expect("a strength slider");
+        (layout, slider)
+    }
+
+    #[test]
+    fn the_strength_slider_runs_from_its_styles_weakest_to_strongest() {
+        use crate::editor::{EditCommand, Redaction, Tools};
+        let tools = Tools {
+            redaction: Some(Redaction::Pixelate),
+            ..Tools::default()
+        };
+        let (layout, button) = slider(tools);
+        let (x, y, w, h) = button.rect;
+        let at = |x: f32| slider_command(&layout, f64::from(x));
+        let strength = |n| Some(SessionCommand::Edit(EditCommand::Strength(n)));
+        // Past either end of the track it holds at the end.
+        assert_eq!(at(x), strength(2));
+        assert_eq!(at(x - 100.0), strength(2));
+        assert_eq!(at(x + w), strength(48));
+        assert_eq!(at(x + w + 100.0), strength(48));
+        // A click sets the strength under the pointer.
+        let mid = command_at(&layout, f64::from(x + w / 2.0), f64::from(y + h / 2.0));
+        let Some(SessionCommand::Edit(EditCommand::Strength(n))) = mid else {
+            panic!("a click on the slider sets the strength, got {mid:?}");
+        };
+        assert!((2..48).contains(&n), "{n} is between the ends");
+        // Elsewhere a click is the button's own command.
+        let first = &layout[0];
+        assert_eq!(
+            command_at(
+                &layout,
+                f64::from(first.rect.0 + 1.0),
+                f64::from(first.rect.1 + 1.0)
+            ),
+            Some(first.command.clone())
+        );
+        // A row without a slider has nothing to drag.
+        assert_eq!(slider_command(&layout[..1], f64::from(x)), None);
+    }
+
+    #[test]
+    fn the_strength_slider_keeps_its_width_whatever_it_shows() {
+        use crate::editor::{Redaction, Strengths, Tools};
+        let width = |redaction, pixelate, blur| {
+            slider(Tools {
+                redaction: Some(redaction),
+                strengths: Strengths { pixelate, blur },
+                ..Tools::default()
+            })
+            .1
+            .rect
+            .2
+        };
+        let w = width(Redaction::Blur, 2, 1);
+        assert_eq!(width(Redaction::Blur, 2, 32), w);
+        assert_eq!(width(Redaction::Pixelate, 48, 1), w);
+        assert_eq!(width(Redaction::Pixelate, 2, 1), w);
+    }
+
+    #[test]
+    fn the_strength_slider_follows_the_redaction_tools() {
+        use crate::editor::{EditCommand, Redaction, Tool, Tools};
+        let (layout, button) = slider(Tools {
+            tool: Tool::Blur,
+            redaction: Some(Redaction::Blur),
+            ..Tools::default()
+        });
+        // It sits with the redaction tools, after Spotlight.
+        let at = layout.iter().position(|b| b.rect == button.rect).unwrap();
+        assert_eq!(
+            layout[at - 1].command,
+            SessionCommand::Edit(EditCommand::Tool(Tool::Spotlight))
+        );
+        assert_eq!(button.group, 1);
+        assert!(matches!(
+            button.kind,
+            ToolKind::Slider { label: "Blur", .. }
+        ));
+        // With nothing to set there is none.
+        let none = editor_toolbar_layout(1920, 1080, &appearance(), Tools::default());
+        assert!(
+            none.iter()
+                .all(|b| !matches!(b.kind, ToolKind::Slider { .. })),
+            "{none:?}"
+        );
+    }
+
     #[test]
     fn the_editor_row_has_its_tools_settings_history_and_done() {
         use crate::editor::{EditCommand, Tool, Tools};
@@ -1304,6 +1532,7 @@ mod tests {
             fill: true,
             color: 0xff34_c759,
             width: 6,
+            ..Tools::default()
         };
         let layout = editor_toolbar_layout(1920, 1080, &appearance(), tools);
         let commands: Vec<_> = layout.iter().map(|b| b.command.clone()).collect();
@@ -1311,6 +1540,7 @@ mod tests {
             .iter()
             .map(|&t| SessionCommand::Edit(EditCommand::Tool(t)))
             .collect();
+        // Drawing ellipses there is no strength to set.
         expected.extend([
             SessionCommand::Edit(EditCommand::NextColor),
             SessionCommand::Edit(EditCommand::ToggleFill),

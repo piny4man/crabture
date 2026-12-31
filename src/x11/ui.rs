@@ -162,6 +162,8 @@ pub struct Ui<'a> {
     last_region: Option<LastRegion>,
     /// The annotation editor, open on the area selected on that monitor.
     editor: Option<(usize, Editor)>,
+    /// The monitor whose strength slider the left button is dragging.
+    sliding: Option<usize>,
 }
 
 impl<'a> Ui<'a> {
@@ -213,6 +215,7 @@ impl<'a> Ui<'a> {
             label_generation: 0,
             last_region: None,
             editor: None,
+            sliding: None,
         };
         ui.pointer_moved(pointer);
         ui
@@ -260,8 +263,9 @@ impl<'a> Ui<'a> {
         };
         self.size_entry.clear();
         let tolerance = GRAB_TOLERANCE * self.scale as i32;
-        let mut editor =
-            Editor::new((w, h), tolerance).with_palette(editor::palette(&self.appearance.colors));
+        let mut editor = Editor::new((w, h), tolerance)
+            .with_palette(editor::palette(&self.appearance.colors))
+            .with_strengths(self.appearance.redaction);
         if let Some(frame) = self.frames.get(idx) {
             let (fw, fh) = frame.dimensions();
             if x + w <= fw && y + h <= fh {
@@ -320,10 +324,20 @@ impl<'a> Ui<'a> {
     /// The toolbar button at a monitor-local physical position.
     fn button_at(&self, idx: usize, (x, y): (i32, i32)) -> Option<(usize, SessionCommand)> {
         let preferences = self.preferences()?;
-        let mut layout = self.layout(idx, preferences);
+        let layout = self.layout(idx, preferences);
         let scale = self.scale as f64;
-        let hit = render::button_at(&layout, f64::from(x) / scale, f64::from(y) / scale)?;
-        Some((hit, layout.swap_remove(hit).command))
+        let (x, y) = (f64::from(x) / scale, f64::from(y) / scale);
+        Some((
+            render::button_at(&layout, x, y)?,
+            render::command_at(&layout, x, y)?,
+        ))
+    }
+
+    /// The strength the slider on monitor `idx` takes with the pointer at
+    /// the monitor-local physical `x`.
+    fn slider_command(&self, idx: usize, x: i32) -> Option<SessionCommand> {
+        let layout = self.layout(idx, self.preferences()?);
+        render::slider_command(&layout, f64::from(x) / self.scale as f64)
     }
 
     fn layout(&self, idx: usize, preferences: GraphicalPreferences) -> Vec<render::ToolButton> {
@@ -361,6 +375,16 @@ impl<'a> Ui<'a> {
     pub fn pointer_moved(&mut self, root: (i32, i32)) {
         self.pointer = root;
         if self.panels.is_empty() {
+            return;
+        }
+        if let Some(idx) = self.sliding {
+            let x = self.panels[idx].local(root).0;
+            // Straight to the editor: `apply` would come back here.
+            if let Some(SessionCommand::Edit(command)) = self.slider_command(idx, x)
+                && let Some((_, editor)) = &mut self.editor
+            {
+                editor.apply(command);
+            }
             return;
         }
         if self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging()) {
@@ -457,6 +481,9 @@ impl<'a> Ui<'a> {
         let idx = self.active;
         let point = self.panels[idx].local(root);
         if let Some((_, command)) = self.button_at(idx, point) {
+            if matches!(command, SessionCommand::Edit(EditCommand::Strength(_))) {
+                self.sliding = Some(idx);
+            }
             self.apply(command);
             return;
         }
@@ -517,6 +544,9 @@ impl<'a> Ui<'a> {
     }
 
     pub fn button_released(&mut self, button: u8, root: (i32, i32)) {
+        if button == LEFT_BUTTON && self.sliding.take().is_some() {
+            return self.pointer_moved(root);
+        }
         if button == LEFT_BUTTON
             && let Some(point) = self.editor_point(root)
             && let Some((_, editor)) = &mut self.editor
@@ -1715,6 +1745,56 @@ mod tests {
         ui.key_pressed(Keysym::e);
         assert!(ui.editor(0).is_some(), "e opens the editor");
         ui
+    }
+
+    #[test]
+    fn the_editor_opens_at_the_appearance_redaction_strengths() {
+        let strengths = editor::Strengths {
+            pixelate: 20,
+            blur: 3,
+        };
+        let mut ui = ui(Purpose::Hud(prefs(CaptureMode::Area)));
+        ui.appearance.redaction = strengths;
+        drag(&mut ui, (100, 100), (400, 300));
+        ui.key_pressed(Keysym::e);
+        assert_eq!(ui.editor(0).unwrap().tools().strengths, strengths);
+    }
+
+    #[test]
+    fn dragging_the_strength_slider_sets_the_strength_until_release() {
+        let mut ui = annotating();
+        // Drawing rectangles there is no slider; the blur tool brings it.
+        let has_slider = |ui: &Ui| {
+            ui.layout(0, ui.preferences().unwrap())
+                .iter()
+                .any(|b| matches!(b.command, SessionCommand::Edit(EditCommand::Strength(_))))
+        };
+        assert!(!has_slider(&ui));
+        ui.key_pressed(Keysym::b);
+        assert!(has_slider(&ui));
+        let layout = ui.layout(0, ui.preferences().unwrap());
+        let slider = layout
+            .iter()
+            .find(|b| matches!(b.command, SessionCommand::Edit(EditCommand::Strength(_))))
+            .expect("the editor row has a strength slider");
+        let (x, y, w, h) = slider.rect;
+        let (left, mid_y) = (x as i32 + 1, (y + h / 2.0) as i32);
+        let blur = |ui: &Ui| ui.editor(0).unwrap().tools().strengths.blur;
+        // A press at the track's left end is the weakest blur.
+        ui.button_pressed(LEFT_BUTTON, (left, mid_y));
+        assert_eq!(blur(&ui), 1);
+        assert!(
+            ui.editor(0).unwrap().shapes().is_empty(),
+            "it draws nothing"
+        );
+        // The drag follows the pointer, off the button and past the end.
+        ui.pointer_moved(((x + w) as i32 + 200, mid_y - 300));
+        assert_eq!(blur(&ui), 32);
+        ui.button_released(LEFT_BUTTON, ((x + w) as i32 + 200, mid_y - 300));
+        // Once released, moving does nothing to it.
+        ui.pointer_moved((left, mid_y));
+        assert_eq!(blur(&ui), 32);
+        assert!(ui.editor(0).unwrap().shapes().is_empty());
     }
 
     /// The editor's first colour: the theme's accent.

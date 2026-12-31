@@ -461,6 +461,7 @@ fn run_legacy_overlay(
         size_entry: SizeEntry::default(),
         last_region,
         editor: None,
+        sliding: None,
         wheel: 0.0,
         exit: false,
         cancelled: false,
@@ -564,6 +565,7 @@ pub fn run_screenshot_hud(
         size_entry: SizeEntry::default(),
         last_region,
         editor: None,
+        sliding: None,
         wheel: 0.0,
         exit: false,
         cancelled: false,
@@ -971,6 +973,8 @@ struct OverlayState {
     last_region: Option<LastRegion>,
     /// The annotation editor, open on the area selected on that overlay.
     editor: Option<(usize, Editor)>,
+    /// The output whose strength slider the left button is dragging.
+    sliding: Option<usize>,
     /// Wheel travel not yet a whole notch, in notches.
     wheel: f64,
     exit: bool,
@@ -1207,7 +1211,9 @@ impl OverlayState {
         let ov = &self.overlays[idx];
         let tolerance = editor_tolerance(ov.grid.0, ov.surface_w);
         let palette = editor::palette(&self.appearance.colors);
-        let mut editor = Editor::new(crop, tolerance).with_palette(palette);
+        let mut editor = Editor::new(crop, tolerance)
+            .with_palette(palette)
+            .with_strengths(self.appearance.redaction);
         // The frame and the selection share the grid of physical pixels.
         if let (Some(pixels), Some(selection)) = (&ov.pixels, ov.selection) {
             editor = editor.with_backdrop(pixels.backdrop(selection));
@@ -3090,13 +3096,18 @@ impl PointerHandler for OverlayState {
                     if self.hud_active {
                         let mode = self.preferences.mode;
                         if button == 0x110 {
-                            let mut layout = self.overlays[idx].toolbar_layout(
+                            let layout = self.overlays[idx].toolbar_layout(
                                 self.preferences,
                                 &self.appearance,
                                 self.editor.as_ref().map(|(_, e)| e.tools()),
                             );
-                            if let Some(button_idx) = render::button_at(&layout, lx, ly) {
-                                let command = layout.swap_remove(button_idx).command;
+                            if let Some(command) = render::command_at(&layout, lx, ly) {
+                                if matches!(
+                                    command,
+                                    SessionCommand::Edit(editor::EditCommand::Strength(_))
+                                ) {
+                                    self.sliding = Some(idx);
+                                }
                                 self.perf_input(InputKind::HudPress);
                                 self.apply_hud_command(command, qh);
                                 return;
@@ -3192,6 +3203,9 @@ impl PointerHandler for OverlayState {
                     }
                 }
                 PointerEventKind::Release { button, .. } => {
+                    if button == 0x110 && self.sliding.take().is_some() {
+                        continue;
+                    }
                     if button == 0x110 && self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging())
                     {
                         let point = self.editor_point(idx, (lx, ly));
@@ -3238,6 +3252,19 @@ impl PointerHandler for OverlayState {
                             self.redraw(idx, qh);
                         }
                         return;
+                    }
+                }
+                PointerEventKind::Motion { .. } if self.sliding.is_some() => {
+                    // The press grabbed the pointer: it stays on this output.
+                    if self.sliding == Some(idx) {
+                        let layout = self.overlays[idx].toolbar_layout(
+                            self.preferences,
+                            &self.appearance,
+                            self.editor.as_ref().map(|(_, e)| e.tools()),
+                        );
+                        if let Some(command) = render::slider_command(&layout, lx) {
+                            self.apply_hud_command(command, qh);
+                        }
                     }
                 }
                 PointerEventKind::Motion { .. }

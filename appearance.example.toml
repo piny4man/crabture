@@ -35,3 +35,12 @@
 # [font]
 # family = "JetBrainsMono Nerd Font Mono"
 # path = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
+
+# How strongly the editor's redaction boxes hide what is under them, in
+# pixels at 1× scale: the side of a pixelate block and the blur radius.
+# The toolbar's strength slider changes them for the session only; this
+# file is never rewritten. Out-of-range values are clamped, with a warning.
+
+# [redaction]
+# pixelate = 12   # 2..=48
+# blur = 8        # 1..=32
