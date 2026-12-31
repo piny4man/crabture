@@ -42,6 +42,7 @@ impl Backdrop {
 
     /// The `w` × `h` pixels with their top-left at `(x, y)`, which must lie
     /// inside.
+    #[cfg(test)]
     pub fn region(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u32> {
         let stride = self.width as usize;
         (y as usize..(y + h) as usize)
@@ -63,28 +64,50 @@ fn pack([r, g, b]: [u32; 3]) -> u32 {
 
 /// `pixels`, `w` × `h`, in square blocks of `block` pixels from the
 /// top-left, each the rounded mean of the pixels it covers.  The blocks on
-/// the right and bottom edges are cut to fit.
-#[hotpath::measure(label = "redact_pixelate")]
+/// the right and bottom edges are cut to fit.  The editor draws [`shrink`]'s
+/// blocks up itself; this is what that comes to.
+#[cfg(test)]
 pub fn pixelate(pixels: &[u32], w: usize, h: usize, block: usize) -> Vec<u32> {
     let block = block.max(1);
+    let means = shrink(pixels, w, w, h, block);
+    let lw = w.div_ceil(block);
     let mut out = vec![0u32; w * h];
+    for (y, row) in out.chunks_exact_mut(w.max(1)).enumerate() {
+        let means = &means[y / block * lw..];
+        for (run, &mean) in row.chunks_mut(block).zip(means) {
+            run.fill(mean);
+        }
+    }
+    out
+}
+
+/// `pixels`, `w` × `h` in rows `stride` apart, made `block` times smaller:
+/// one pixel for each of [`pixelate`]'s blocks, the rounded mean of the
+/// pixels it covers, `ceil(w / block)` × `ceil(h / block)` in all.
+#[hotpath::measure(label = "redact_shrink")]
+pub fn shrink(pixels: &[u32], stride: usize, w: usize, h: usize, block: usize) -> Vec<u32> {
+    let block = block.max(1);
+    let lw = w.div_ceil(block);
+    let mut out = Vec::with_capacity(lw * h.div_ceil(block));
+    // One row of blocks at a time, summed a pixel row at a time.
+    let mut sums = vec![[0u32; 3]; lw];
     for by in (0..h).step_by(block) {
         let y1 = (by + block).min(h);
-        for bx in (0..w).step_by(block) {
-            let x1 = (bx + block).min(w);
-            let mut sum = [0u32; 3];
-            for y in by..y1 {
-                for &px in &pixels[y * w + bx..y * w + x1] {
+        sums.fill([0; 3]);
+        for y in by..y1 {
+            let row = &pixels[y * stride..][..w];
+            for (sum, run) in sums.iter_mut().zip(row.chunks(block)) {
+                for &px in run {
                     for (s, c) in sum.iter_mut().zip(channels(px)) {
                         *s += c;
                     }
                 }
             }
-            let n = ((y1 - by) * (x1 - bx)) as u32;
-            let mean = pack(sum.map(|s| (s + n / 2) / n));
-            for y in by..y1 {
-                out[y * w + bx..y * w + x1].fill(mean);
-            }
+        }
+        for (bx, sum) in sums.iter().enumerate() {
+            let cols = (bx * block + block).min(w) - bx * block;
+            let n = ((y1 - by) * cols) as u32;
+            out.push(pack(sum.map(|s| (s + n / 2) / n)));
         }
     }
     out
@@ -293,6 +316,27 @@ mod tests {
     }
 
     #[test]
+    fn shrinking_keeps_one_mean_for_each_block() {
+        let (w, h) = (7, 5);
+        let src = noise(w, h);
+        let pixelated = pixelate(&src, w, h, 3);
+        // Blocks of 3: three columns, the last of one pixel; two rows.
+        let small = shrink(&src, w, w, h, 3);
+        assert_eq!(small.len(), 3 * 2);
+        for (i, &px) in small.iter().enumerate() {
+            let (bx, by) = (i % 3 * 3, i / 3 * 3);
+            assert_eq!(px, pixelated[by * w + bx], "block {i}");
+        }
+        assert_eq!(shrink(&src, w, w, h, 1), src);
+        // A box inside a wider image is read row by row from it.
+        let inner = shrink(&src[w + 2..], w, 4, 3, 2);
+        let cut: Vec<u32> = (1..4)
+            .flat_map(|y| src[y * w + 2..y * w + 6].to_vec())
+            .collect();
+        assert_eq!(inner, shrink(&cut, 4, 4, 3, 2));
+    }
+
+    #[test]
     #[ignore = "times the redaction filters against their budgets; run with --release"]
     fn redaction_filters_fit_their_budgets() {
         let pixels: Vec<u32> = (0..1000 * 1000u32)
@@ -306,7 +350,7 @@ mod tests {
             start.elapsed() / 10
         };
         let blur = time(&|| blur(&pixels, 1000, 1000, 16));
-        let pixelate = time(&|| pixelate(&pixels, 1000, 1000, 24));
+        let pixelate = time(&|| shrink(&pixels, 1000, 1000, 1000, 24));
         eprintln!("1000×1000: blur {blur:?}, pixelate {pixelate:?}");
         assert!(
             blur <= std::time::Duration::from_millis(8),

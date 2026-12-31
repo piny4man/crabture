@@ -1763,6 +1763,15 @@ mod tests {
     #[test]
     fn dragging_the_strength_slider_sets_the_strength_until_release() {
         let mut ui = annotating();
+        // Drawing rectangles there is no slider; the blur tool brings it.
+        let has_slider = |ui: &Ui| {
+            ui.layout(0, ui.preferences().unwrap())
+                .iter()
+                .any(|b| matches!(b.command, SessionCommand::Edit(EditCommand::Strength(_))))
+        };
+        assert!(!has_slider(&ui));
+        ui.key_pressed(Keysym::b);
+        assert!(has_slider(&ui));
         let layout = ui.layout(0, ui.preferences().unwrap());
         let slider = layout
             .iter()

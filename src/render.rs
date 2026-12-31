@@ -404,7 +404,9 @@ pub fn editor_toolbar_layout(
             )
         })
         .collect();
-    specs.push(slider_spec(font, tools.redaction, tools.strengths));
+    if let Some(style) = tools.redaction {
+        specs.push(slider_spec(font, style, tools.strengths));
+    }
     let chip = |category, value: String, shortcut, command| {
         let w = chip_width(font, category, &value, shortcut);
         let kind = ToolKind::Chip {
@@ -1443,7 +1445,7 @@ mod tests {
     fn the_strength_slider_runs_from_its_styles_weakest_to_strongest() {
         use crate::editor::{EditCommand, Redaction, Tools};
         let tools = Tools {
-            redaction: Redaction::Pixelate,
+            redaction: Some(Redaction::Pixelate),
             ..Tools::default()
         };
         let (layout, button) = slider(tools);
@@ -1480,7 +1482,7 @@ mod tests {
         use crate::editor::{Redaction, Strengths, Tools};
         let width = |redaction, pixelate, blur| {
             slider(Tools {
-                redaction,
+                redaction: Some(redaction),
                 strengths: Strengths { pixelate, blur },
                 ..Tools::default()
             })
@@ -1492,6 +1494,34 @@ mod tests {
         assert_eq!(width(Redaction::Blur, 2, 32), w);
         assert_eq!(width(Redaction::Pixelate, 48, 1), w);
         assert_eq!(width(Redaction::Pixelate, 2, 1), w);
+    }
+
+    #[test]
+    fn the_strength_slider_follows_the_redaction_tools() {
+        use crate::editor::{EditCommand, Redaction, Tool, Tools};
+        let (layout, button) = slider(Tools {
+            tool: Tool::Blur,
+            redaction: Some(Redaction::Blur),
+            ..Tools::default()
+        });
+        // It sits with the redaction tools, after Spotlight.
+        let at = layout.iter().position(|b| b.rect == button.rect).unwrap();
+        assert_eq!(
+            layout[at - 1].command,
+            SessionCommand::Edit(EditCommand::Tool(Tool::Spotlight))
+        );
+        assert_eq!(button.group, 1);
+        assert!(matches!(
+            button.kind,
+            ToolKind::Slider { label: "Blur", .. }
+        ));
+        // With nothing to set there is none.
+        let none = editor_toolbar_layout(1920, 1080, &appearance(), Tools::default());
+        assert!(
+            none.iter()
+                .all(|b| !matches!(b.kind, ToolKind::Slider { .. })),
+            "{none:?}"
+        );
     }
 
     #[test]
@@ -1510,8 +1540,8 @@ mod tests {
             .iter()
             .map(|&t| SessionCommand::Edit(EditCommand::Tool(t)))
             .collect();
+        // Drawing ellipses there is no strength to set.
         expected.extend([
-            SessionCommand::Edit(EditCommand::Strength(8)),
             SessionCommand::Edit(EditCommand::NextColor),
             SessionCommand::Edit(EditCommand::ToggleFill),
             SessionCommand::Edit(EditCommand::CycleWidth),
@@ -1523,17 +1553,14 @@ mod tests {
         ]);
         assert_eq!(commands, expected);
         let groups: Vec<_> = layout.iter().map(|b| b.group).collect();
-        assert_eq!(
-            groups,
-            [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
-        );
+        assert_eq!(groups, [0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]);
         // Laid out left to right with a wider gap between groups.
         let gap = |i: usize| layout[i + 1].rect.0 - (layout[i].rect.0 + layout[i].rect.2);
         assert_eq!(gap(0), BTN_GAP);
         assert_eq!(gap(5), GROUP_GAP);
-        assert_eq!(gap(9), GROUP_GAP);
-        assert_eq!(gap(12), GROUP_GAP);
-        assert_eq!(gap(15), GROUP_GAP);
+        assert_eq!(gap(8), GROUP_GAP);
+        assert_eq!(gap(11), GROUP_GAP);
+        assert_eq!(gap(14), GROUP_GAP);
         // Only the current tool is active; the settings show what is set.
         let active: Vec<_> = layout
             .iter()
@@ -1545,7 +1572,7 @@ mod tests {
             [SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse))]
         );
         assert!(matches!(
-            layout[10].kind,
+            layout[9].kind,
             ToolKind::Swatch {
                 color: 0xff34_c759,
                 ..
@@ -1555,8 +1582,8 @@ mod tests {
             ToolKind::Chip { value, .. } => value.clone(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(value(11), "On");
-        assert_eq!(value(12), "6 px");
+        assert_eq!(value(10), "On");
+        assert_eq!(value(11), "6 px");
         assert!(render_toolbar(&layout, prefs(), &appearance(), 1, None).is_some());
         // It fits a 1280 px wide screen.
         let narrow = editor_toolbar_layout(1280, 800, &appearance(), tools);

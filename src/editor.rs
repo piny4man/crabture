@@ -18,8 +18,8 @@ use smithay_client_toolkit::seat::keyboard::Keysym;
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use tiny_skia::{
-    Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, Stroke, Transform,
+    Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pattern, Pixmap,
+    SpreadMode, Stroke, Transform,
 };
 
 /// The stroke a new editor starts with: opaque red (straight ARGB), 4 crop
@@ -200,9 +200,10 @@ pub struct Tools {
     pub width: u32,
     /// What the next pixelate and blur boxes are drawn at.
     pub strengths: Strengths,
-    /// Which of the pixelate and blur strengths the toolbar's slider sets:
-    /// the tool last picked, or the box last selected.
-    pub redaction: Redaction,
+    /// Which of the pixelate and blur strengths the toolbar's slider sets,
+    /// if any: the selected box's, else the current tool's.  Only
+    /// [`Editor::tools`] fills it in.
+    pub redaction: Option<Redaction>,
 }
 
 impl Default for Tools {
@@ -213,7 +214,7 @@ impl Default for Tools {
             color: DEFAULT_COLOR,
             width: DEFAULT_WIDTH,
             strengths: Strengths::default(),
-            redaction: Redaction::Blur,
+            redaction: None,
         }
     }
 }
@@ -1053,6 +1054,11 @@ pub struct Redactor {
     patches: Vec<(Patch, Pixmap)>,
 }
 
+/// The blur radius, in pixels of the shrunken box, that a wide blur is
+/// made at: a box made smaller by `f` is blurred by `radius / f`, at least
+/// this, wide enough that the blocks it was shrunk to don't show.
+const BLUR_SHRINK_RADIUS: usize = 4;
+
 /// A redacted box: its style and where it is, in backdrop pixels.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Patch {
@@ -1099,6 +1105,23 @@ impl Redactor {
         })
     }
 
+    /// `patch`'s strength in backdrop pixels.
+    fn backdrop_strength(&self, patch: Patch) -> usize {
+        let s = self.scale.0.max(self.scale.1);
+        (patch.strength as f32 * s).round() as usize
+    }
+
+    /// How many times smaller than `patch` its pixels are made: a
+    /// pixelation its block, a blur as many as keep its radius at
+    /// [`BLUR_SHRINK_RADIUS`] or more.
+    fn shrinking(&self, patch: Patch) -> u32 {
+        let strength = self.backdrop_strength(patch);
+        match patch.style {
+            Redaction::Blur => (strength / BLUR_SHRINK_RADIUS).max(1) as u32,
+            _ => strength.max(1) as u32,
+        }
+    }
+
     /// The opaque pixels that take `patch`'s place, made again only when
     /// it is not one of the last ones made.
     fn pixmap<'u>(
@@ -1110,14 +1133,21 @@ impl Redactor {
             Some(i) => self.patches.swap_remove(i).1,
             None => {
                 let (w, h) = (patch.w as usize, patch.h as usize);
-                let region = self.backdrop.region(patch.x, patch.y, patch.w, patch.h);
-                let s = self.scale.0.max(self.scale.1);
-                let strength = (patch.strength as f32 * s).round() as usize;
-                let pixels = match patch.style {
-                    Redaction::Blur => redact::blur(&region, w, h, strength),
-                    _ => redact::pixelate(&region, w, h, strength),
-                };
-                let mut pixmap = Pixmap::new(patch.w, patch.h)?;
+                let stride = self.backdrop.width as usize;
+                let corner = patch.y as usize * stride + patch.x as usize;
+                let region = &self.backdrop.pixels[corner..];
+                let strength = self.backdrop_strength(patch);
+                // Made `f` times smaller: a pixelation is its blocks; a blur
+                // is blurred `f` times less, the same blur in the time its
+                // smaller size takes.  Either is drawn back up to the box.
+                let f = self.shrinking(patch) as usize;
+                let (lw, lh) = (w.div_ceil(f), h.div_ceil(f));
+                let mut pixels = redact::shrink(region, stride, w, h, f);
+                if patch.style == Redaction::Blur {
+                    let radius = (strength as f32 / f as f32).round().max(1.0) as usize;
+                    pixels = redact::blur(&pixels, lw, lh, radius);
+                }
+                let mut pixmap = Pixmap::new(lw as u32, lh as u32)?;
                 for (out, px) in pixmap
                     .data_mut()
                     .as_chunks_mut::<4>()
@@ -1133,6 +1163,111 @@ impl Redactor {
         };
         used.push((patch, made));
         used.last().map(|(_, p)| p)
+    }
+}
+
+/// Draw `small`, the opaque pixels of `patch` made `f` times smaller, over
+/// `patch` on `pixmap` through `to`, which maps backdrop pixels onto it: a
+/// blur smoothly, a pixelation block by block.
+///
+/// They are copied, being opaque, the box's pixels picked as tiny-skia
+/// fills a rectangle without antialiasing: those whose centres it covers.
+/// tiny-skia itself is left the rare transform that turns or skews.
+fn draw_patch(pixmap: &mut Pixmap, small: &Pixmap, patch: Patch, f: u32, to: Transform) {
+    let smooth = patch.style == Redaction::Blur;
+    if to.kx != 0.0 || to.ky != 0.0 || to.sx <= 0.0 || to.sy <= 0.0 {
+        let Some(rect) = tiny_skia::Rect::from_xywh(
+            patch.x as f32,
+            patch.y as f32,
+            patch.w as f32,
+            patch.h as f32,
+        ) else {
+            return;
+        };
+        let paint = Paint {
+            shader: Pattern::new(
+                small.as_ref(),
+                SpreadMode::Pad,
+                if smooth {
+                    FilterQuality::Bilinear
+                } else {
+                    FilterQuality::Nearest
+                },
+                1.0,
+                Transform::from_translate(patch.x as f32, patch.y as f32)
+                    .pre_scale(f as f32, f as f32),
+            ),
+            anti_alias: false,
+            ..Paint::default()
+        };
+        pixmap.fill_rect(rect, &paint, to, None);
+        return;
+    }
+    let f = f as f32;
+    // Along one axis: the first pixel the box covers, and for each pixel
+    // from there the two of `small` it is made of and the second's weight
+    // out of 256.
+    let axis = |lo: u32, len: u32, s: f32, t: f32, max: u32, n: u32| {
+        let edge = |b: u32| ((b as f32 * s + t - 0.5).ceil().max(0.0) as u32).min(max);
+        let (d0, d1) = (edge(lo), edge(lo + len));
+        let last = i64::from(n) - 1;
+        let taps: Vec<(usize, usize, u32)> = (d0..d1)
+            .map(|d| {
+                let u = ((d as f32 + 0.5 - t) / s - lo as f32) / f;
+                if smooth {
+                    let u = u - 0.5;
+                    let i = u.floor();
+                    let w = ((u - i) * 256.0).round() as u32;
+                    let i = i as i64;
+                    (
+                        i.clamp(0, last) as usize,
+                        (i + 1).clamp(0, last) as usize,
+                        w,
+                    )
+                } else {
+                    let i = (u.floor() as i64).clamp(0, last) as usize;
+                    (i, i, 0)
+                }
+            })
+            .collect();
+        (d0 as usize, taps)
+    };
+    let (lw, lh) = (small.width(), small.height());
+    let (x0, cols) = axis(patch.x, patch.w, to.sx, to.tx, pixmap.width(), lw);
+    let (y0, rows) = axis(patch.y, patch.h, to.sy, to.ty, pixmap.height(), lh);
+    let (lw, width, n) = (lw as usize, pixmap.width() as usize, cols.len());
+    let (Some(&(top, ..)), Some(&(_, bottom, _))) = (rows.first(), rows.last()) else {
+        return;
+    };
+    // The rows of `small` the box shows, each mixed out to the box's width
+    // first: what is left for each pixel is a mix of the two above and
+    // below it, which runs straight along a row.
+    let src = small.data().as_chunks::<4>().0;
+    let mut wide = vec![0u8; (bottom + 1 - top) * n * 4];
+    for (j, out) in (top..=bottom).zip(wide.chunks_exact_mut(n * 4)) {
+        let row = &src[j * lw..][..lw];
+        for (out, &(i0, i1, wx)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+            let (a, b) = (row[i0], row[i1]);
+            for c in 0..4 {
+                let v = u32::from(a[c]) * (256 - wx) + u32::from(b[c]) * wx;
+                out[c] = ((v + 128) >> 8) as u8;
+            }
+        }
+    }
+    let dst = pixmap.data_mut();
+    for (dy, &(j0, j1, wy)) in rows.iter().enumerate() {
+        let start = ((y0 + dy) * width + x0) * 4;
+        let out = &mut dst[start..start + n * 4];
+        let a = &wide[(j0 - top) * n * 4..][..n * 4];
+        if wy == 0 || j0 == j1 {
+            out.copy_from_slice(a);
+            continue;
+        }
+        let b = &wide[(j1 - top) * n * 4..][..n * 4];
+        let (wa, wb) = (256 - wy as u16, wy as u16);
+        for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
+            *out = ((u16::from(a) * wa + u16::from(b) * wb + 128) >> 8) as u8;
+        }
     }
 }
 
@@ -1175,19 +1310,8 @@ pub fn rasterize(
                 let Some(patch_pixmap) = r.pixmap(patch, &mut used) else {
                     continue;
                 };
-                let paint = PixmapPaint {
-                    quality: FilterQuality::Nearest,
-                    ..PixmapPaint::default()
-                };
                 let to = transform.pre_scale(1.0 / scale.0, 1.0 / scale.1);
-                pixmap.draw_pixmap(
-                    patch.x as i32,
-                    patch.y as i32,
-                    patch_pixmap.as_ref(),
-                    &paint,
-                    to,
-                    None,
-                );
+                draw_patch(pixmap, patch_pixmap, patch, r.shrinking(patch), to);
             }
             None => {
                 let mut paint = Paint::default();
@@ -1400,6 +1524,9 @@ pub struct Editor {
     /// The box whose strength changed last and the revision that left,
     /// so that changes in a row are undone together.
     restrength: Option<(usize, u64)>,
+    /// The strength slider follows the tool, picked after the selection,
+    /// rather than the selected box.
+    slider_follows_tool: bool,
 }
 
 /// Every shape rasterized onto the whole on-screen area of the crop.
@@ -1433,6 +1560,7 @@ impl Editor {
             layer: RefCell::new(None),
             redactor: RefCell::new(None),
             restrength: None,
+            slider_follows_tool: true,
         }
     }
 
@@ -1481,7 +1609,32 @@ impl Editor {
 
     /// What the next shape is drawn with.
     pub fn tools(&self) -> Tools {
-        self.tools
+        Tools {
+            redaction: self.slider_style(),
+            ..self.tools
+        }
+    }
+
+    /// The style the strength slider sets, of the tool and the selected
+    /// box whichever came last; none when neither is a pixelate or blur.
+    fn slider_style(&self) -> Option<Redaction> {
+        let tool = match self.tools.tool {
+            Tool::Pixelate => Some(Redaction::Pixelate),
+            Tool::Blur => Some(Redaction::Blur),
+            _ => None,
+        };
+        let selected = match self.selected.and_then(|i| self.shapes.get(i)) {
+            Some(Shape {
+                kind: ShapeKind::Redact { style, .. },
+                ..
+            }) if *style != Redaction::Spotlight => Some(*style),
+            _ => None,
+        };
+        if self.slider_follows_tool {
+            tool.or(selected)
+        } else {
+            selected.or(tool)
+        }
     }
 
     #[cfg(test)]
@@ -1768,11 +1921,7 @@ impl Editor {
             EditCommand::Back => return false,
             EditCommand::Tool(tool) => {
                 self.tools.tool = tool;
-                match tool {
-                    Tool::Pixelate => self.tools.redaction = Redaction::Pixelate,
-                    Tool::Blur => self.tools.redaction = Redaction::Blur,
-                    _ => {}
-                }
+                self.slider_follows_tool = true;
             }
             EditCommand::ToggleFill => self.tools.fill = !self.tools.fill,
             EditCommand::NextColor | EditCommand::PrevColor => {
@@ -1796,7 +1945,9 @@ impl Editor {
                     .unwrap_or(WIDTHS[0]);
             }
             EditCommand::Strength(strength) => {
-                let style = self.tools.redaction;
+                let Some(style) = self.slider_style() else {
+                    return false;
+                };
                 self.tools.strengths.set(style, strength);
                 let changed = self.restrength_selected(style, self.tools.strengths.get(style));
                 return changed || self.tools != before;
@@ -1885,13 +2036,7 @@ impl Editor {
         if self.selected == index {
             return;
         }
-        // The slider follows the selected box.
-        if let Some(ShapeKind::Redact { style, .. }) =
-            index.and_then(|i| self.shapes.get(i)).map(|s| &s.kind)
-            && *style != Redaction::Spotlight
-        {
-            self.tools.redaction = *style;
-        }
+        self.slider_follows_tool = false;
         // The frame goes round the shape's bounds.
         let frames = [self.selected, index]
             .into_iter()
@@ -2782,6 +2927,60 @@ mod tests {
         }
     }
 
+    /// A redactor over `w` × `h` noise at 1:1.
+    fn noisy_redactor(w: u32, h: u32) -> Redactor {
+        let backdrop = Backdrop {
+            width: w,
+            height: h,
+            pixels: (0..w * h)
+                .map(|i| i.wrapping_mul(2_654_435_761) & 0xff_ffff)
+                .collect(),
+        };
+        Redactor::new(backdrop, (1.0, 1.0))
+    }
+
+    #[test]
+    fn a_wide_blur_is_made_at_a_fraction_of_its_size() {
+        let mut redactor = noisy_redactor(400, 300);
+        let size = |redactor: &mut Redactor, strength| {
+            let patch = redactor
+                .patch_at(Redaction::Blur, strength, (0, 0, 400, 300))
+                .unwrap();
+            let mut used = Vec::new();
+            let pixmap = redactor.pixmap(patch, &mut used).unwrap();
+            (pixmap.width(), pixmap.height())
+        };
+        // A narrow one is made whole, a wide one a quarter of its radius
+        // smaller each way: the blur takes as long as its pixels.
+        assert_eq!(size(&mut redactor, 4), (400, 300));
+        assert_eq!(size(&mut redactor, 32), (50, 38));
+    }
+
+    #[test]
+    #[ignore = "times a screen-sized blur against its budget; run with --release"]
+    fn a_screen_sized_blur_fits_its_budget() {
+        let (w, h) = (3840, 2160);
+        let mut redactor = noisy_redactor(w, h);
+        let mut pixmap = Pixmap::new(w, h).unwrap();
+        let start = std::time::Instant::now();
+        for strength in 25..=32 {
+            let shape = Shape::redact((0, 0), (w as i32, h as i32), Redaction::Blur)
+                .with_strength(strength);
+            rasterize(
+                &[shape],
+                &mut pixmap,
+                Transform::identity(),
+                Some(&mut redactor),
+            );
+        }
+        let each = start.elapsed() / 8;
+        eprintln!("{w}×{h} blur: {each:?}");
+        assert!(
+            each <= std::time::Duration::from_millis(25),
+            "took {each:?}"
+        );
+    }
+
     #[test]
     fn without_a_backdrop_a_redaction_shows_opaque() {
         let editor = {
@@ -2839,10 +3038,10 @@ mod tests {
             blur: 3,
         });
         editor.apply(EditCommand::Tool(Tool::Pixelate));
-        assert_eq!(editor.tools().redaction, Redaction::Pixelate);
+        assert_eq!(editor.tools().redaction, Some(Redaction::Pixelate));
         draw(&mut editor, (10, 10), (60, 40));
         editor.apply(EditCommand::Tool(Tool::Blur));
-        assert_eq!(editor.tools().redaction, Redaction::Blur);
+        assert_eq!(editor.tools().redaction, Some(Redaction::Blur));
         editor.apply(EditCommand::Strength(5));
         draw(&mut editor, (100, 100), (160, 140));
         let strengths: Vec<_> = editor.shapes().iter().map(Shape::strength).collect();
@@ -2902,17 +3101,42 @@ mod tests {
         draw(&mut editor, (10, 10), (60, 40));
         editor.apply(EditCommand::Tool(Tool::Blur));
         draw(&mut editor, (100, 100), (160, 140));
-        assert_eq!(editor.tools().redaction, Redaction::Blur);
+        assert_eq!(editor.tools().redaction, Some(Redaction::Blur));
         editor.press((35, 25));
         editor.release((35, 25));
         assert_eq!(editor.selected(), Some(0));
-        assert_eq!(editor.tools().redaction, Redaction::Pixelate);
+        assert_eq!(editor.tools().redaction, Some(Redaction::Pixelate));
         editor.apply(EditCommand::Strength(30));
         assert_eq!(editor.shapes()[0].strength(), Some(30));
         assert_eq!(
             editor.shapes()[1].strength(),
             Some(Strengths::default().blur)
         );
+    }
+
+    #[test]
+    fn the_slider_is_offered_only_for_a_blur_or_pixelate() {
+        let mut editor = editor();
+        // Drawing a rectangle there is nothing for it to set.
+        assert_eq!(editor.tools().redaction, None);
+        assert!(!editor.apply(EditCommand::Strength(20)));
+        assert_eq!(editor.tools().strengths, Strengths::default());
+        editor.apply(EditCommand::Tool(Tool::Spotlight));
+        assert_eq!(editor.tools().redaction, None);
+        editor.apply(EditCommand::Tool(Tool::Pixelate));
+        assert_eq!(editor.tools().redaction, Some(Redaction::Pixelate));
+        editor.apply(EditCommand::Tool(Tool::Blur));
+        assert_eq!(editor.tools().redaction, Some(Redaction::Blur));
+        // A selected blur box keeps it whatever the tool.
+        draw(&mut editor, (10, 10), (60, 40));
+        editor.apply(EditCommand::Tool(Tool::Rect));
+        assert_eq!(editor.selected(), Some(0));
+        assert_eq!(editor.tools().redaction, Some(Redaction::Blur));
+        // And it goes with the selection.
+        editor.press((300, 300));
+        editor.release((300, 300));
+        assert_eq!(editor.selected(), None);
+        assert_eq!(editor.tools().redaction, None);
     }
 
     #[test]
