@@ -6,6 +6,7 @@
 //! `$XDG_CONFIG_HOME/crabture/appearance.toml` always win. Alpha, geometry,
 //! overlay dimming, and Capture's on-accent contrast stay application-owned.
 
+use crate::editor::{Redaction, Strengths};
 use ab_glyph::FontVec;
 use serde::Deserialize;
 use std::{
@@ -109,6 +110,8 @@ impl UiFont {
 pub struct Appearance {
     pub colors: ColorSet,
     font: UiFont,
+    /// What the editor's pixelate and blur boxes start at.
+    pub redaction: Strengths,
 }
 
 impl Appearance {
@@ -116,6 +119,7 @@ impl Appearance {
         Self {
             colors: ColorSet::built_in(),
             font: bundled_font(),
+            redaction: Strengths::default(),
         }
     }
 
@@ -150,6 +154,14 @@ struct RawFile {
     appearance: RawAppearance,
     colors: RawColors,
     font: RawFont,
+    redaction: RawRedaction,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawRedaction {
+    pixelate: Option<i64>,
+    blur: Option<i64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -270,9 +282,34 @@ pub fn resolve_from_toml(
         appearance: Appearance {
             colors,
             font: load_font(font_path.as_deref(), family),
+            redaction: redaction_strengths(&raw.redaction, &mut warnings),
         },
         warnings,
     })
+}
+
+/// The `[redaction]` strengths over the defaults, each kept within its
+/// range with a warning when it is not.
+fn redaction_strengths(raw: &RawRedaction, warnings: &mut Vec<String>) -> Strengths {
+    let mut strengths = Strengths::default();
+    for (field, style, value) in [
+        ("redaction.pixelate", Redaction::Pixelate, raw.pixelate),
+        ("redaction.blur", Redaction::Blur, raw.blur),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        let range = Strengths::range(style);
+        let (lo, hi) = (i64::from(*range.start()), i64::from(*range.end()));
+        let kept = value.clamp(lo, hi);
+        if kept != value {
+            warnings.push(format!(
+                "{field} = {value} is outside {lo}..={hi}; using {kept}"
+            ));
+        }
+        strengths.set(style, kept as u32);
+    }
+    strengths
 }
 
 fn patch_has_colors(patch: &AppearancePatch) -> bool {
@@ -1032,6 +1069,62 @@ theme_file = "~/themes/swatches.toml"
         let err = resolve_from_toml("[appearance]\nmystery = 1\n", None, None).unwrap_err();
         assert!(
             err.0.contains("mystery") || err.0.contains("unknown"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn redaction_strengths_come_from_the_redaction_table() {
+        let loaded =
+            resolve_from_toml("[redaction]\nblur = 20\npixelate = 6\n", None, None).unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(
+            loaded.appearance.redaction,
+            Strengths {
+                pixelate: 6,
+                blur: 20
+            }
+        );
+        let partial = resolve_from_toml("[redaction]\nblur = 3\n", None, None).unwrap();
+        assert_eq!(
+            partial.appearance.redaction,
+            Strengths {
+                blur: 3,
+                ..Strengths::default()
+            }
+        );
+        let none = resolve_from_toml("", None, None).unwrap();
+        assert_eq!(none.appearance.redaction, Strengths::default());
+    }
+
+    #[test]
+    fn out_of_range_redaction_strengths_are_kept_in_range_with_a_warning() {
+        let loaded =
+            resolve_from_toml("[redaction]\nblur = 500\npixelate = 0\n", None, None).unwrap();
+        let blur = Strengths::range(Redaction::Blur);
+        let pixelate = Strengths::range(Redaction::Pixelate);
+        assert_eq!(
+            loaded.appearance.redaction,
+            Strengths {
+                pixelate: *pixelate.start(),
+                blur: *blur.end()
+            }
+        );
+        assert_eq!(loaded.warnings.len(), 2, "{:?}", loaded.warnings);
+        assert!(loaded.warnings.iter().any(|w| w.contains("redaction.blur")));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("redaction.pixelate"))
+        );
+    }
+
+    #[test]
+    fn unknown_redaction_field_is_rejected() {
+        let err = resolve_from_toml("[redaction]\nradius = 4\n", None, None).unwrap_err();
+        assert!(
+            err.0.contains("radius") || err.0.contains("unknown"),
             "{err}"
         );
     }

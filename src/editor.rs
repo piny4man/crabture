@@ -16,6 +16,7 @@ use crate::selection::KeyModifiers;
 use crate::session::SessionCommand;
 use smithay_client_toolkit::seat::keyboard::Keysym;
 use std::cell::RefCell;
+use std::ops::RangeInclusive;
 use tiny_skia::{
     Color, FillRule, FilterQuality, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap,
     PixmapPaint, Stroke, Transform,
@@ -63,11 +64,53 @@ const CHUNK: i32 = 24;
 /// resized shape damages both where it was and where it is.
 const MAX_DAMAGE_PIECES: usize = 32;
 
-/// The side of one pixelate block, in crop pixels.
-const PIXEL_BLOCK: f32 = 12.0;
+/// How strong the pixelate and blur boxes are, in crop pixels: the side of
+/// one pixelate block and the radius of each of the blur's box passes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Strengths {
+    pub pixelate: u32,
+    pub blur: u32,
+}
 
-/// The radius of each of the blur's box passes, in crop pixels.
-const BLUR_RADIUS: f32 = 8.0;
+impl Default for Strengths {
+    fn default() -> Self {
+        Self {
+            pixelate: 12,
+            blur: 8,
+        }
+    }
+}
+
+impl Strengths {
+    /// The strengths `style` can take; a spotlight has none.
+    pub fn range(style: Redaction) -> RangeInclusive<u32> {
+        match style {
+            Redaction::Pixelate => 2..=48,
+            Redaction::Blur => 1..=32,
+            Redaction::Spotlight => 0..=0,
+        }
+    }
+
+    /// The strength `style` is drawn at.
+    pub fn get(self, style: Redaction) -> u32 {
+        match style {
+            Redaction::Pixelate => self.pixelate,
+            Redaction::Blur => self.blur,
+            Redaction::Spotlight => 0,
+        }
+    }
+
+    /// `style` drawn at `strength`, kept within its range.
+    pub fn set(&mut self, style: Redaction, strength: u32) {
+        let range = Self::range(style);
+        let strength = strength.clamp(*range.start(), *range.end());
+        match style {
+            Redaction::Pixelate => self.pixelate = strength,
+            Redaction::Blur => self.blur = strength,
+            Redaction::Spotlight => {}
+        }
+    }
+}
 
 /// How dark a spotlight makes everything outside its boxes: the alpha of
 /// the black laid over it.
@@ -155,6 +198,11 @@ pub struct Tools {
     pub color: u32,
     /// The stroke width, in crop pixels.
     pub width: u32,
+    /// What the next pixelate and blur boxes are drawn at.
+    pub strengths: Strengths,
+    /// Which of the pixelate and blur strengths the toolbar's slider sets:
+    /// the tool last picked, or the box last selected.
+    pub redaction: Redaction,
 }
 
 impl Default for Tools {
@@ -164,6 +212,8 @@ impl Default for Tools {
             fill: false,
             color: DEFAULT_COLOR,
             width: DEFAULT_WIDTH,
+            strengths: Strengths::default(),
+            redaction: Redaction::Blur,
         }
     }
 }
@@ -226,6 +276,9 @@ pub enum ShapeKind {
         x1: i32,
         y1: i32,
         style: Redaction,
+        /// The pixelate block or blur radius, in crop pixels; 0 for a
+        /// spotlight.
+        strength: u32,
     },
 }
 
@@ -463,8 +516,8 @@ impl Shape {
         }
     }
 
-    /// A redaction or spotlight box with corners `a` and `b`.  It has no
-    /// colour or stroke of its own.
+    /// A redaction or spotlight box with corners `a` and `b`, at the
+    /// default strength.  It has no colour or stroke of its own.
     pub fn redact(a: (i32, i32), b: (i32, i32), style: Redaction) -> Shape {
         let (x0, y0, x1, y1) = ordered(a, b);
         Shape {
@@ -474,9 +527,32 @@ impl Shape {
                 x1,
                 y1,
                 style,
+                strength: Strengths::default().get(style),
             },
             color: 0,
             width: 0,
+        }
+    }
+
+    /// The same pixelate or blur box at `strength`, kept within its range;
+    /// any other shape as it is.
+    pub fn with_strength(mut self, strength: u32) -> Shape {
+        if let ShapeKind::Redact {
+            style, strength: s, ..
+        } = &mut self.kind
+        {
+            let mut strengths = Strengths::default();
+            strengths.set(*style, strength);
+            *s = strengths.get(*style);
+        }
+        self
+    }
+
+    /// The pixelate block or blur radius of a redaction box.
+    pub fn strength(&self) -> Option<u32> {
+        match self.kind {
+            ShapeKind::Redact { strength, .. } => Some(strength),
+            _ => None,
         }
     }
 
@@ -698,7 +774,12 @@ impl Shape {
                 };
                 make(anchor, far, color, width).filled(*fill)
             }
-            (ShapeKind::Redact { style, .. }, Handle::Side(hx, hy)) => {
+            (
+                ShapeKind::Redact {
+                    style, strength, ..
+                },
+                Handle::Side(hx, hy),
+            ) => {
                 let (x0, y0, x1, y1) = self.extent();
                 let anchor = (
                     if hx == Some(false) { x1 } else { x0 },
@@ -712,7 +793,7 @@ impl Shape {
                     if hx.is_some() { point.0 } else { x1 },
                     if hy.is_some() { point.1 } else { y1 },
                 );
-                Shape::redact(anchor, far, *style)
+                Shape::redact(anchor, far, *style).with_strength(*strength)
             }
             (ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b }, Handle::End(end)) => {
                 let anchor = if end { *a } else { *b };
@@ -799,12 +880,14 @@ impl Shape {
                 x1,
                 y1,
                 style,
+                strength,
             } => ShapeKind::Redact {
                 x0: x0 + dx,
                 y0: y0 + dy,
                 x1: x1 + dx,
                 y1: y1 + dy,
                 style: *style,
+                strength: *strength,
             },
         };
         Shape {
@@ -974,6 +1057,7 @@ pub struct Redactor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Patch {
     style: Redaction,
+    strength: u32,
     x: u32,
     y: u32,
     w: u32,
@@ -991,7 +1075,12 @@ impl Redactor {
     }
 
     /// The box `extent` in crop pixels as backdrop pixels, cut to it.
-    fn patch_at(&self, style: Redaction, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> Option<Patch> {
+    fn patch_at(
+        &self,
+        style: Redaction,
+        strength: u32,
+        (x0, y0, x1, y1): (i32, i32, i32, i32),
+    ) -> Option<Patch> {
         let (sx, sy) = self.scale;
         let axis = |lo: i32, hi: i32, s: f32, max: u32| {
             let lo = ((lo as f32 * s).floor().max(0.0) as u32).min(max);
@@ -1000,7 +1089,14 @@ impl Redactor {
         };
         let (x, w) = axis(x0, x1, sx, self.backdrop.width);
         let (y, h) = axis(y0, y1, sy, self.backdrop.height);
-        (w > 0 && h > 0).then_some(Patch { style, x, y, w, h })
+        (w > 0 && h > 0).then_some(Patch {
+            style,
+            strength,
+            x,
+            y,
+            w,
+            h,
+        })
     }
 
     /// The opaque pixels that take `patch`'s place, made again only when
@@ -1016,11 +1112,10 @@ impl Redactor {
                 let (w, h) = (patch.w as usize, patch.h as usize);
                 let region = self.backdrop.region(patch.x, patch.y, patch.w, patch.h);
                 let s = self.scale.0.max(self.scale.1);
+                let strength = (patch.strength as f32 * s).round() as usize;
                 let pixels = match patch.style {
-                    Redaction::Blur => {
-                        redact::blur(&region, w, h, (BLUR_RADIUS * s).round() as usize)
-                    }
-                    _ => redact::pixelate(&region, w, h, (PIXEL_BLOCK * s).round() as usize),
+                    Redaction::Blur => redact::blur(&region, w, h, strength),
+                    _ => redact::pixelate(&region, w, h, strength),
                 };
                 let mut pixmap = Pixmap::new(patch.w, patch.h)?;
                 for (out, px) in pixmap
@@ -1056,7 +1151,10 @@ pub fn rasterize(
     let mut used = Vec::new();
     let mut spotlights = Vec::new();
     for shape in shapes {
-        let ShapeKind::Redact { style, .. } = shape.kind else {
+        let ShapeKind::Redact {
+            style, strength, ..
+        } = shape.kind
+        else {
             continue;
         };
         let (x0, y0, x1, y1) = shape.extent();
@@ -1071,7 +1169,7 @@ pub fn rasterize(
         match redactor.as_deref_mut() {
             Some(r) => {
                 let scale = r.scale;
-                let Some(patch) = r.patch_at(style, shape.extent()) else {
+                let Some(patch) = r.patch_at(style, strength, shape.extent()) else {
                     continue;
                 };
                 let Some(patch_pixmap) = r.pixmap(patch, &mut used) else {
@@ -1179,6 +1277,9 @@ pub enum EditCommand {
     Narrower,
     /// The next of [`WIDTHS`] past the current width, round to the first.
     CycleWidth,
+    /// Set the strength of [`Tools::redaction`], and of the selected box
+    /// when it is one of that style, kept within [`Strengths::range`].
+    Strength(u32),
     Undo,
     Redo,
     /// Remove the selected shape.
@@ -1296,6 +1397,9 @@ pub struct Editor {
     layer: RefCell<Option<Layer>>,
     /// The frozen pixels of the crop, which redaction boxes are made from.
     redactor: RefCell<Option<Redactor>>,
+    /// The box whose strength changed last and the revision that left,
+    /// so that changes in a row are undone together.
+    restrength: Option<(usize, u64)>,
 }
 
 /// Every shape rasterized onto the whole on-screen area of the crop.
@@ -1328,6 +1432,7 @@ impl Editor {
             floor: 0,
             layer: RefCell::new(None),
             redactor: RefCell::new(None),
+            restrength: None,
         }
     }
 
@@ -1344,6 +1449,15 @@ impl Editor {
     #[cfg(test)]
     pub fn backdrop(&self) -> Option<Backdrop> {
         self.redactor.borrow().as_ref().map(|r| r.backdrop.clone())
+    }
+
+    /// The editor drawing its pixelate and blur boxes at `strengths`.
+    pub fn with_strengths(mut self, strengths: Strengths) -> Self {
+        let mut kept = Strengths::default();
+        kept.set(Redaction::Pixelate, strengths.pixelate);
+        kept.set(Redaction::Blur, strengths.blur);
+        self.tools.strengths = kept;
+        self
     }
 
     /// The editor drawing in the first of `palette`, cycling through it;
@@ -1415,6 +1529,7 @@ impl Editor {
             fill,
             color,
             width,
+            ..
         } = self.tools;
         let constrain = |f: Constraint| {
             if self.constrain {
@@ -1437,8 +1552,15 @@ impl Editor {
             Tool::Arrow => Shape::arrow(start, constrain(snap45), color, width),
             Tool::Pen => Shape::pen(stroke(), color, width),
             Tool::Marker => Shape::marker(stroke(), color, width),
-            Tool::Pixelate => Shape::redact(start, constrain(square), Redaction::Pixelate),
-            Tool::Blur => Shape::redact(start, constrain(square), Redaction::Blur),
+            Tool::Pixelate | Tool::Blur => {
+                let style = if tool == Tool::Pixelate {
+                    Redaction::Pixelate
+                } else {
+                    Redaction::Blur
+                };
+                Shape::redact(start, constrain(square), style)
+                    .with_strength(self.tools.strengths.get(style))
+            }
             Tool::Spotlight => Shape::redact(start, constrain(square), Redaction::Spotlight),
         }
     }
@@ -1644,7 +1766,14 @@ impl Editor {
             EditCommand::Redo => return self.redo(),
             EditCommand::Delete => return self.delete_selected(),
             EditCommand::Back => return false,
-            EditCommand::Tool(tool) => self.tools.tool = tool,
+            EditCommand::Tool(tool) => {
+                self.tools.tool = tool;
+                match tool {
+                    Tool::Pixelate => self.tools.redaction = Redaction::Pixelate,
+                    Tool::Blur => self.tools.redaction = Redaction::Blur,
+                    _ => {}
+                }
+            }
             EditCommand::ToggleFill => self.tools.fill = !self.tools.fill,
             EditCommand::NextColor | EditCommand::PrevColor => {
                 let n = self.palette.len();
@@ -1665,6 +1794,12 @@ impl Editor {
                     .into_iter()
                     .find(|&w| w > self.tools.width)
                     .unwrap_or(WIDTHS[0]);
+            }
+            EditCommand::Strength(strength) => {
+                let style = self.tools.redaction;
+                self.tools.strengths.set(style, strength);
+                let changed = self.restrength_selected(style, self.tools.strengths.get(style));
+                return changed || self.tools != before;
             }
         }
         self.tools != before
@@ -1720,9 +1855,42 @@ impl Editor {
         old
     }
 
+    /// Draw the selected box at `strength`, when it is a `style` box at
+    /// another.  Changes in a row make one step to undo.
+    fn restrength_selected(&mut self, style: Redaction, strength: u32) -> bool {
+        let Some(index) = self.selected else {
+            return false;
+        };
+        let shape = &self.shapes[index];
+        let ShapeKind::Redact { style: s, .. } = shape.kind else {
+            return false;
+        };
+        if s != style || shape.strength() == Some(strength) {
+            return false;
+        }
+        // Nothing else has shown since the last change to this box.
+        if self.restrength != Some((index, self.revision)) {
+            self.undo.push(self.shapes.clone());
+            self.redo.clear();
+        }
+        let new = shape.clone().with_strength(strength);
+        let damage: Vec<Rect> = shape.damage().into_iter().chain(new.damage()).collect();
+        self.shapes[index] = new;
+        self.changed(damage);
+        self.restrength = Some((index, self.revision));
+        true
+    }
+
     fn select(&mut self, index: Option<usize>) {
         if self.selected == index {
             return;
+        }
+        // The slider follows the selected box.
+        if let Some(ShapeKind::Redact { style, .. }) =
+            index.and_then(|i| self.shapes.get(i)).map(|s| &s.kind)
+            && *style != Redaction::Spotlight
+        {
+            self.tools.redaction = *style;
         }
         // The frame goes round the shape's bounds.
         let frames = [self.selected, index]
@@ -2662,6 +2830,103 @@ mod tests {
             editor.shapes(),
             [Shape::redact((20, 15), (90, 60), Redaction::Pixelate)]
         );
+    }
+
+    #[test]
+    fn a_redaction_box_is_drawn_at_its_tools_strength() {
+        let mut editor = editor().with_strengths(Strengths {
+            pixelate: 20,
+            blur: 3,
+        });
+        editor.apply(EditCommand::Tool(Tool::Pixelate));
+        assert_eq!(editor.tools().redaction, Redaction::Pixelate);
+        draw(&mut editor, (10, 10), (60, 40));
+        editor.apply(EditCommand::Tool(Tool::Blur));
+        assert_eq!(editor.tools().redaction, Redaction::Blur);
+        editor.apply(EditCommand::Strength(5));
+        draw(&mut editor, (100, 100), (160, 140));
+        let strengths: Vec<_> = editor.shapes().iter().map(Shape::strength).collect();
+        // The pixelate box was not selected when the blur's strength changed.
+        assert_eq!(strengths, [Some(20), Some(5)]);
+        assert_eq!(editor.tools().strengths.blur, 5);
+    }
+
+    #[test]
+    fn strength_is_kept_within_its_range() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Blur));
+        editor.apply(EditCommand::Strength(999));
+        assert_eq!(
+            editor.tools().strengths.blur,
+            *Strengths::range(Redaction::Blur).end()
+        );
+        editor.apply(EditCommand::Tool(Tool::Pixelate));
+        editor.apply(EditCommand::Strength(0));
+        assert_eq!(
+            editor.tools().strengths.pixelate,
+            *Strengths::range(Redaction::Pixelate).start()
+        );
+        let shape = Shape::redact((0, 0), (5, 5), Redaction::Spotlight).with_strength(9);
+        assert_eq!(shape.strength(), Some(0));
+    }
+
+    #[test]
+    fn strength_changes_the_selected_box_in_one_undo_step() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Blur));
+        draw(&mut editor, (10, 10), (60, 40));
+        assert_eq!(editor.selected(), Some(0));
+        let revision = editor.revision();
+        for strength in [12, 16, 20] {
+            assert!(editor.apply(EditCommand::Strength(strength)));
+        }
+        assert_eq!(editor.shapes()[0].strength(), Some(20));
+        // Its box is repainted.
+        let damage = editor.damage_since(revision).unwrap();
+        assert!(inside(&damage, (35, 25)));
+        // Setting it again changes nothing.
+        assert!(!editor.apply(EditCommand::Strength(20)));
+        assert!(editor.undo());
+        assert_eq!(
+            editor.shapes()[0].strength(),
+            Some(Strengths::default().blur)
+        );
+        assert!(editor.undo());
+        assert!(editor.shapes().is_empty());
+    }
+
+    #[test]
+    fn selecting_a_box_points_the_slider_at_its_style() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Pixelate));
+        draw(&mut editor, (10, 10), (60, 40));
+        editor.apply(EditCommand::Tool(Tool::Blur));
+        draw(&mut editor, (100, 100), (160, 140));
+        assert_eq!(editor.tools().redaction, Redaction::Blur);
+        editor.press((35, 25));
+        editor.release((35, 25));
+        assert_eq!(editor.selected(), Some(0));
+        assert_eq!(editor.tools().redaction, Redaction::Pixelate);
+        editor.apply(EditCommand::Strength(30));
+        assert_eq!(editor.shapes()[0].strength(), Some(30));
+        assert_eq!(
+            editor.shapes()[1].strength(),
+            Some(Strengths::default().blur)
+        );
+    }
+
+    #[test]
+    fn a_stronger_redaction_exports_differently() {
+        for style in [Redaction::Pixelate, Redaction::Blur] {
+            let frame = noisy(80, 60);
+            let export = |strength| {
+                let mut image = frame.clone();
+                let shape = Shape::redact((10, 8), (60, 50), style).with_strength(strength);
+                export_annotated(&mut image, &[shape], (1.0, 1.0));
+                image
+            };
+            assert_ne!(export(2), export(20), "{style:?}");
+        }
     }
 
     #[test]
