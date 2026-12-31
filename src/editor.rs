@@ -213,6 +213,48 @@ pub struct Tools {
     /// if any: the selected box's, else the current tool's.  Only
     /// [`Editor::tools`] fills it in.
     pub redaction: Option<Redaction>,
+    /// The colours the swatch popover offers, while it is open.  Only
+    /// [`Editor::tools`] fills it in.
+    pub swatches: Option<Swatches>,
+}
+
+/// How many of the colours used last the editor keeps.
+pub const RECENT_COLORS: usize = 5;
+
+/// The most theme colours the swatch popover shows.
+const MAX_THEME_COLORS: usize = 8;
+
+/// The colours the swatch popover offers: the theme's, then those used
+/// last, newest first.  Fixed arrays keep [`Tools`] `Copy`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Swatches {
+    theme: [u32; MAX_THEME_COLORS],
+    theme_len: usize,
+    recent: [u32; RECENT_COLORS],
+    recent_len: usize,
+}
+
+impl Swatches {
+    pub fn new(theme: &[u32], recent: &[u32]) -> Self {
+        let mut swatches = Self::default();
+        for &color in theme.iter().take(MAX_THEME_COLORS) {
+            swatches.theme[swatches.theme_len] = color;
+            swatches.theme_len += 1;
+        }
+        for &color in recent.iter().take(RECENT_COLORS) {
+            swatches.recent[swatches.recent_len] = color;
+            swatches.recent_len += 1;
+        }
+        swatches
+    }
+
+    pub fn theme(&self) -> &[u32] {
+        &self.theme[..self.theme_len]
+    }
+
+    pub fn recent(&self) -> &[u32] {
+        &self.recent[..self.recent_len]
+    }
 }
 
 impl Default for Tools {
@@ -224,6 +266,7 @@ impl Default for Tools {
             width: DEFAULT_WIDTH,
             strengths: Strengths::default(),
             redaction: None,
+            swatches: None,
         }
     }
 }
@@ -1561,6 +1604,15 @@ pub enum EditCommand {
     ToggleFill,
     NextColor,
     PrevColor,
+    /// Draw in this straight-alpha ARGB colour, closing the swatch popover.
+    SetColor(u32),
+    /// Open the swatch popover, or close it.
+    TogglePalette,
+    /// Draw in the frozen colour under the pointer; with `copy`, its hex
+    /// goes to the clipboard too, through [`Editor::take_copied`].
+    Pick {
+        copy: bool,
+    },
     /// A pixel wider stroke, or narrower, within [`MIN_WIDTH`]..[`MAX_WIDTH`].
     Wider,
     Narrower,
@@ -1588,7 +1640,8 @@ pub enum EditCommand {
 /// Without Ctrl, `a` `l` `r` `e` `p` `m` pick the arrow, line, rectangle,
 /// ellipse, pen and marker, `t` `n` the text and numbered steps, `x` `b`
 /// `s` the pixelate, blur and spotlight boxes, `f` toggles fill, `c` and Shift+C step the
-/// colour, `[` and `]` the width, and `w` cycles widths.
+/// colour, `i` picks it from the image and Shift+I copies its hex too, `[`
+/// and `]` the width, and `w` cycles widths.
 pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> {
     let tool = |tool| Some(EditCommand::Tool(tool));
     match keysym {
@@ -1613,6 +1666,10 @@ pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> 
         Keysym::C => Some(EditCommand::PrevColor),
         Keysym::c if modifiers.shift => Some(EditCommand::PrevColor),
         Keysym::c => Some(EditCommand::NextColor),
+        Keysym::I => Some(EditCommand::Pick { copy: true }),
+        Keysym::i => Some(EditCommand::Pick {
+            copy: modifiers.shift,
+        }),
         Keysym::w | Keysym::W => Some(EditCommand::CycleWidth),
         Keysym::bracketright => Some(EditCommand::Wider),
         Keysym::bracketleft => Some(EditCommand::Narrower),
@@ -1722,6 +1779,14 @@ pub struct Editor {
     slider_follows_tool: bool,
     /// The text being typed, and what to undo to once it is done.
     typing: Option<(usize, Vec<Shape>)>,
+    /// Where the pointer is, in crop pixels, as last told.
+    pointer: Option<(i32, i32)>,
+    /// The colours drawn with or picked last, newest first.
+    recent: Vec<u32>,
+    /// The swatch popover is open.
+    palette_open: bool,
+    /// A picked colour whose hex is to go to the clipboard.
+    copied: Option<u32>,
 }
 
 /// Every shape rasterized onto the whole on-screen area of the crop.
@@ -1757,6 +1822,10 @@ impl Editor {
             restrength: None,
             slider_follows_tool: true,
             typing: None,
+            pointer: None,
+            recent: Vec::with_capacity(RECENT_COLORS + 1),
+            palette_open: false,
+            copied: None,
         }
     }
 
@@ -1807,7 +1876,63 @@ impl Editor {
     pub fn tools(&self) -> Tools {
         Tools {
             redaction: self.slider_style(),
+            swatches: self
+                .palette_open
+                .then(|| Swatches::new(&self.palette, &self.recent)),
             ..self.tools
+        }
+    }
+
+    /// The colours drawn with or picked last, newest first, at most
+    /// [`RECENT_COLORS`].
+    #[cfg(test)]
+    pub fn recent_colors(&self) -> &[u32] {
+        &self.recent
+    }
+
+    /// The pointer is at `point`, in crop pixels, pressed or not: where the
+    /// eyedropper picks.
+    pub fn hover(&mut self, point: (i32, i32)) {
+        self.pointer = Some(point);
+    }
+
+    /// The colour a pick asked to copy, once.
+    pub fn take_copied(&mut self) -> Option<u32> {
+        self.copied.take()
+    }
+
+    /// `color` was used: it goes to the front of the recent colours.
+    fn used(&mut self, color: u32) {
+        self.recent.retain(|&c| c != color);
+        self.recent.insert(0, color);
+        self.recent.truncate(RECENT_COLORS);
+    }
+
+    /// The frozen colour under the pointer, opaque, if it is on the crop.
+    fn color_under_pointer(&self) -> Option<u32> {
+        let (x, y) = self.pointer?;
+        let (cw, ch) = (self.crop.0 as i32, self.crop.1 as i32);
+        if !(0..cw).contains(&x) || !(0..ch).contains(&y) {
+            return None;
+        }
+        let redactor = self.redactor.borrow();
+        let redactor = redactor.as_ref()?;
+        let backdrop = &redactor.backdrop;
+        let (sx, sy) = redactor.scale;
+        let at = |v: i32, s: f32, len: u32| {
+            (((v as f32 + 0.5) * s) as u32).min(len.saturating_sub(1)) as usize
+        };
+        let bx = at(x, sx, backdrop.width);
+        let by = at(y, sy, backdrop.height);
+        let pixel = backdrop.pixels.get(by * backdrop.width as usize + bx)?;
+        Some(0xff00_0000 | (pixel & 0x00ff_ffff))
+    }
+
+    /// Draw in `color`; `c` steps on from it when it is in the palette.
+    fn set_color(&mut self, color: u32) {
+        self.tools.color = color;
+        if let Some(index) = self.palette.iter().position(|&c| c == color) {
+            self.color_index = index;
         }
     }
 
@@ -1969,6 +2094,7 @@ impl Editor {
             self.cancel_drag();
         }
         self.finish_text();
+        self.pointer = Some(point);
         let point = self.clamp_point(point);
         self.pending = Some(self.shapes.clone());
         if let (Some(index), Some(handle)) = (self.selected, self.handle_at(point)) {
@@ -2005,6 +2131,7 @@ impl Editor {
 
     /// The pointer moved to `point` while pressed.
     pub fn motion(&mut self, point: (i32, i32)) {
+        self.pointer = Some(point);
         let point = self.clamp_point(point);
         let (index, shape) = match &mut self.drag {
             None => return,
@@ -2105,11 +2232,16 @@ impl Editor {
                     false
                 }
                 Some(shape) => {
+                    let color =
+                        (!matches!(shape.kind, ShapeKind::Redact { .. })).then_some(shape.color);
                     if !matches!(
                         shape.kind,
                         ShapeKind::Pen { .. } | ShapeKind::Marker { .. } | ShapeKind::Step { .. }
                     ) {
                         self.select(Some(self.shapes.len() - 1));
+                    }
+                    if let Some(color) = color {
+                        self.used(color);
                     }
                     true
                 }
@@ -2135,11 +2267,34 @@ impl Editor {
     /// or what the next one is drawn with.
     pub fn apply(&mut self, command: EditCommand) -> bool {
         let before = self.tools;
+        let was_open = self.palette_open;
         match command {
             EditCommand::Undo => return self.undo(),
             EditCommand::Redo => return self.redo(),
             EditCommand::Delete => return self.delete_selected(),
-            EditCommand::Back => return false,
+            EditCommand::Back => {
+                // An open popover closes first.
+                return std::mem::take(&mut self.palette_open);
+            }
+            EditCommand::TogglePalette => {
+                self.palette_open = !self.palette_open;
+                return true;
+            }
+            EditCommand::SetColor(color) => {
+                self.palette_open = false;
+                self.set_color(color);
+            }
+            EditCommand::Pick { copy } => {
+                let Some(color) = self.color_under_pointer() else {
+                    return false;
+                };
+                self.palette_open = false;
+                self.set_color(color);
+                self.used(color);
+                if copy {
+                    self.copied = Some(color);
+                }
+            }
             EditCommand::Type(ch) => {
                 return self.edit_text(|text| {
                     text.push(ch);
@@ -2199,7 +2354,7 @@ impl Editor {
                 self.changed(damage);
             }
         }
-        self.tools != before
+        self.tools != before || self.palette_open != was_open || self.copied.is_some()
     }
 
     /// Change the text being typed with `edit`, which tells whether it did.
@@ -4199,5 +4354,134 @@ mod tests {
                 .count();
             assert!(off > 10, "{color:08x}: {off} {centre:?}");
         }
+    }
+    /// A 4×2 crop whose backdrop is twice as fine, each pixel its own colour.
+    fn picking_editor() -> Editor {
+        let (w, h) = (8u32, 4u32);
+        let pixels = (0..w * h).map(|i| 0x0010_2000 + i).collect();
+        Editor::new((4, 2), 6).with_backdrop(Backdrop {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+
+    #[test]
+    fn the_eyedropper_picks_the_frozen_pixel_under_the_pointer() {
+        let mut editor = picking_editor();
+        editor.hover((2, 1));
+        assert!(editor.apply(EditCommand::Pick { copy: false }));
+        // Crop (2, 1) covers backdrop (4..6, 2..4); its centre is (5, 3).
+        assert_eq!(
+            editor.tools().color,
+            0xff00_0000 | (0x0010_2000 + 3 * 8 + 5)
+        );
+        assert_eq!(editor.take_copied(), None);
+    }
+
+    #[test]
+    fn shift_eyedropper_also_hands_over_the_hex_once() {
+        let mut editor = picking_editor();
+        editor.hover((0, 0));
+        assert!(editor.apply(EditCommand::Pick { copy: true }));
+        assert_eq!(editor.take_copied(), Some(0xff10_2009));
+        assert_eq!(editor.take_copied(), None);
+    }
+
+    #[test]
+    fn the_eyedropper_needs_the_pointer_on_the_crop_and_a_backdrop() {
+        let mut editor = picking_editor();
+        let before = editor.tools().color;
+        assert!(
+            !editor.apply(EditCommand::Pick { copy: true }),
+            "no pointer yet"
+        );
+        editor.hover((4, 1));
+        assert!(
+            !editor.apply(EditCommand::Pick { copy: true }),
+            "off the crop"
+        );
+        let mut bare = Editor::new((4, 2), 6);
+        bare.hover((1, 1));
+        assert!(!bare.apply(EditCommand::Pick { copy: false }));
+        assert_eq!(editor.tools().color, before);
+        assert_eq!(editor.take_copied(), None);
+    }
+
+    #[test]
+    fn the_i_keys_pick_and_copy() {
+        let none = KeyModifiers::default();
+        let shift = KeyModifiers {
+            shift: true,
+            ..none
+        };
+        assert_eq!(
+            edit_key(Keysym::i, none),
+            Some(EditCommand::Pick { copy: false })
+        );
+        assert_eq!(
+            edit_key(Keysym::I, shift),
+            Some(EditCommand::Pick { copy: true })
+        );
+        assert_eq!(
+            edit_key(Keysym::i, shift),
+            Some(EditCommand::Pick { copy: true })
+        );
+    }
+
+    #[test]
+    fn recent_colours_keep_the_last_five_used_newest_first() {
+        let mut editor = Editor::new((400, 100), 6);
+        assert_eq!(editor.recent_colors(), &[] as &[u32]);
+        let colours = [0xff00_0001, 0xff00_0002, 0xff00_0003, 0xff00_0004];
+        for (i, &c) in colours
+            .iter()
+            .chain(&[0xff00_0002, 0xff00_0005, 0xff00_0006])
+            .enumerate()
+        {
+            editor.apply(EditCommand::SetColor(c));
+            let x = 10 + 50 * i as i32;
+            draw(&mut editor, (x, 5), (x + 5, 50));
+        }
+        assert_eq!(
+            editor.recent_colors(),
+            &[
+                0xff00_0006,
+                0xff00_0005,
+                0xff00_0002,
+                0xff00_0004,
+                0xff00_0003
+            ]
+        );
+    }
+
+    #[test]
+    fn a_colour_counts_as_used_once_drawn_with_or_picked() {
+        let mut editor = picking_editor();
+        editor.apply(EditCommand::SetColor(0xff12_3456));
+        assert_eq!(editor.recent_colors(), &[] as &[u32], "set, not used yet");
+        editor.hover((0, 0));
+        editor.apply(EditCommand::Pick { copy: false });
+        assert_eq!(editor.recent_colors(), &[0xff10_2009]);
+    }
+
+    #[test]
+    fn the_swatch_popover_opens_closes_and_shows_theme_and_recent_colours() {
+        let mut editor = Editor::new((100, 100), 6).with_palette(vec![0xff11_1111, 0xff22_2222]);
+        assert_eq!(editor.tools().swatches, None);
+        assert!(editor.apply(EditCommand::TogglePalette));
+        let swatches = editor.tools().swatches.expect("open");
+        assert_eq!(swatches.theme(), vec![0xff11_1111, 0xff22_2222]);
+        assert_eq!(swatches.recent(), Vec::<u32>::new());
+        // Picking a colour closes it, and `c` steps on from that colour.
+        assert!(editor.apply(EditCommand::SetColor(0xff22_2222)));
+        assert_eq!(editor.tools().swatches, None);
+        editor.apply(EditCommand::NextColor);
+        assert_eq!(editor.tools().color, 0xff11_1111);
+        // Back closes an open popover, and only then leaves.
+        editor.apply(EditCommand::TogglePalette);
+        assert!(editor.apply(EditCommand::Back));
+        assert_eq!(editor.tools().swatches, None);
+        assert!(!editor.apply(EditCommand::Back));
     }
 }

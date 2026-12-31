@@ -387,6 +387,12 @@ impl<'a> Ui<'a> {
             }
             return;
         }
+        // Where the eyedropper picks.
+        if let Some(point) = self.editor_point(root)
+            && let Some((_, editor)) = &mut self.editor
+        {
+            editor.hover(point);
+        }
         if self.editor.as_ref().is_some_and(|(_, e)| e.is_dragging()) {
             if let Some(point) = self.editor_point(root)
                 && let Some((_, editor)) = &mut self.editor
@@ -735,10 +741,22 @@ impl<'a> Ui<'a> {
     fn apply(&mut self, command: SessionCommand) {
         match command {
             SessionCommand::Annotate => self.open_editor(),
-            SessionCommand::Edit(EditCommand::Back) => self.editor = None,
+            SessionCommand::Edit(EditCommand::Back) => {
+                // An open swatch popover closes first.
+                if !self
+                    .editor
+                    .as_mut()
+                    .is_some_and(|(_, e)| e.apply(EditCommand::Back))
+                {
+                    self.editor = None;
+                }
+            }
             SessionCommand::Edit(command) => {
                 if let Some((_, editor)) = &mut self.editor {
                     editor.apply(command);
+                    if let Some(color) = editor.take_copied() {
+                        crate::copy_picked_color(color);
+                    }
                 }
             }
             command => return self.apply_session(command),
