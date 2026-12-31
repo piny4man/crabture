@@ -1381,6 +1381,15 @@ impl OverlayState {
         }
     }
 
+    /// Hands a key to the editor, which types it into a text being written.
+    fn editor_key(&mut self, keysym: Keysym, qh: &QueueHandle<Self>) {
+        let typing = self.editor.as_ref().is_some_and(|(_, e)| e.is_typing());
+        if let Some(command) = editor::session_key(keysym, self.modifiers, typing) {
+            self.perf_input(InputKind::Key);
+            self.apply_hud_command(command, qh);
+        }
+    }
+
     fn apply_hud_command(&mut self, command: SessionCommand, qh: &QueueHandle<Self>) {
         match command {
             SessionCommand::Annotate => {
@@ -2885,10 +2894,7 @@ impl KeyboardHandler for OverlayState {
             return;
         }
         if self.hud_active && self.editor.is_some() {
-            if let Some(command) = editor::session_key(event.keysym, self.modifiers) {
-                self.perf_input(InputKind::Key);
-                self.apply_hud_command(command, qh);
-            }
+            self.editor_key(event.keysym, qh);
             return;
         }
         if matches!(event.keysym, Keysym::m | Keysym::M) {
@@ -2977,9 +2983,14 @@ impl KeyboardHandler for OverlayState {
         _: u32,
         event: KeyEvent,
     ) {
-        // Only the arrows repeat: they nudge the selection.
-        if self.hud_active && selection::is_arrow(event.keysym) && self.selection_key(event.keysym)
-        {
+        // Keys repeat while a text is typed; otherwise only the arrows
+        // repeat: they nudge the selection.
+        if !self.hud_active {
+            return;
+        }
+        if self.editor.as_ref().is_some_and(|(_, e)| e.is_typing()) {
+            self.editor_key(event.keysym, qh);
+        } else if selection::is_arrow(event.keysym) && self.selection_key(event.keysym) {
             self.redraw_all(qh);
         }
     }

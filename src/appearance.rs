@@ -17,7 +17,7 @@ use std::{
 };
 use swatches::{Appearance as SharedAppearance, AppearancePatch, FontFamily, Rgb, Theme};
 
-const BUNDLED_FONT_BYTES: &[u8] = include_bytes!("../assets/Roboto-Medium.ttf");
+pub(crate) const BUNDLED_FONT_BYTES: &[u8] = include_bytes!("../assets/Roboto-Medium.ttf");
 
 const PANEL_FILL_ALPHA: u8 = 236;
 const PANEL_BORDER_ALPHA: u8 = 30;

@@ -651,6 +651,12 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Whether a held key repeats: every key while a text is typed, otherwise
+    /// only the arrows, which nudge the selection.
+    pub fn repeats(&self, keysym: Keysym) -> bool {
+        selection::is_arrow(keysym) || self.editor.as_ref().is_some_and(|(_, e)| e.is_typing())
+    }
+
     pub fn key_pressed(&mut self, keysym: Keysym) {
         if matches!(self.purpose, Purpose::Pick) {
             match loupe::pick_key(keysym) {
@@ -660,8 +666,8 @@ impl<'a> Ui<'a> {
             }
             return;
         }
-        if self.editor.is_some() {
-            if let Some(command) = editor::session_key(keysym, self.modifiers) {
+        if let Some((_, editor)) = &self.editor {
+            if let Some(command) = editor::session_key(keysym, self.modifiers, editor.is_typing()) {
                 self.apply(command);
             }
             return;

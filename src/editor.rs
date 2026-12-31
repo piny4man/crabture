@@ -8,6 +8,7 @@
 //! what the overlay showed.
 
 use crate::appearance::ColorSet;
+use crate::lettering;
 use crate::redact;
 pub use crate::redact::Backdrop;
 use crate::render;
@@ -142,16 +143,22 @@ pub enum Tool {
     Blur,
     /// Boxes kept as they are, everything else dimmed.
     Spotlight,
+    /// Lines of text, typed where the click was.
+    Text,
+    /// A numbered circle; each one the next number.
+    Step,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 9] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Arrow,
         Tool::Line,
         Tool::Rect,
         Tool::Ellipse,
         Tool::Pen,
         Tool::Marker,
+        Tool::Text,
+        Tool::Step,
         Tool::Pixelate,
         Tool::Blur,
         Tool::Spotlight,
@@ -183,6 +190,8 @@ impl Tool {
             Tool::Pixelate => "Pixelate",
             Tool::Blur => "Blur",
             Tool::Spotlight => "Spotlight",
+            Tool::Text => "Text",
+            Tool::Step => "Number",
         }
     }
 }
@@ -281,6 +290,42 @@ pub enum ShapeKind {
         /// spotlight.
         strength: u32,
     },
+    /// Lines of `text`, one per `\n`, from the top left corner `at`; its
+    /// stroke width sets the size, through [`text_px`].
+    Text {
+        at: (i32, i32),
+        text: String,
+    },
+    /// A circle centred on `at`, [`step_radius`] across for its width,
+    /// with its number in it: one more than the steps before it.
+    Step {
+        at: (i32, i32),
+    },
+}
+
+/// The line height text of stroke `width` is written at, in crop pixels.
+pub fn text_px(width: u32) -> f32 {
+    12.0 + 3.0 * width as f32
+}
+
+/// The radius of a step of stroke `width`, in crop pixels.
+pub fn step_radius(width: u32) -> i32 {
+    10 + 2 * width as i32
+}
+
+/// The number each shape shows: the steps count up from 1, in order; every
+/// other shape has none.
+pub fn step_numbers(shapes: &[Shape]) -> Vec<Option<u32>> {
+    let mut n = 0;
+    shapes
+        .iter()
+        .map(|shape| {
+            matches!(shape.kind, ShapeKind::Step { .. }).then(|| {
+                n += 1;
+                n
+            })
+        })
+        .collect()
 }
 
 /// What a [`ShapeKind::Redact`] box does to the pixels under it.
@@ -517,6 +562,45 @@ impl Shape {
         }
     }
 
+    /// `text` written from its top left corner `at`.
+    pub fn text(at: (i32, i32), text: &str, color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Text {
+                at,
+                text: text.into(),
+            },
+            color,
+            width,
+        }
+    }
+
+    /// A numbered circle centred on `at`.
+    pub fn step(at: (i32, i32), color: u32, width: u32) -> Shape {
+        Shape {
+            kind: ShapeKind::Step { at },
+            color,
+            width,
+        }
+    }
+
+    fn layout(&self) -> Option<lettering::Layout> {
+        match &self.kind {
+            ShapeKind::Text { text, .. } => Some(lettering::layout(text, text_px(self.width))),
+            _ => None,
+        }
+    }
+
+    /// Where the caret goes in a text, after its last character.
+    fn caret(&self) -> Option<Rect> {
+        let ShapeKind::Text { at, .. } = self.kind else {
+            return None;
+        };
+        let (x, top, bottom) = self.layout()?.caret;
+        let x = at.0 + x.round() as i32;
+        let (y0, y1) = (at.1 + top.floor() as i32, at.1 + bottom.ceil() as i32);
+        Some(rect_of((x, x + 2), (y0, y1)).intersect(&self.bounds()))
+    }
+
     /// A redaction or spotlight box with corners `a` and `b`, at the
     /// default strength.  It has no colour or stroke of its own.
     pub fn redact(a: (i32, i32), b: (i32, i32), style: Redaction) -> Shape {
@@ -583,6 +667,25 @@ impl Shape {
             | ShapeKind::Redact { x0, y0, x1, y1, .. } => (*x0, *y0, *x1, *y1),
             ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => ordered(*a, *b),
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => extent_of(points),
+            ShapeKind::Text { at, .. } => {
+                let Some(lettering::Layout {
+                    extent: (x0, y0, x1, y1),
+                    ..
+                }) = self.layout()
+                else {
+                    return (at.0, at.1, at.0, at.1);
+                };
+                (
+                    at.0 + x0.floor() as i32,
+                    at.1 + y0.floor() as i32,
+                    at.0 + x1.ceil() as i32,
+                    at.1 + y1.ceil() as i32,
+                )
+            }
+            ShapeKind::Step { at } => {
+                let r = step_radius(self.width);
+                (at.0 - r, at.1 - r, at.0 + r, at.1 + r)
+            }
         }
     }
 
@@ -592,6 +695,8 @@ impl Shape {
         let m = (self.width as i32 + 1) / 2 + 1;
         match self.kind {
             ShapeKind::Ellipse { .. } => m + 1,
+            // Filled, its antialiasing and curves.
+            ShapeKind::Text { .. } | ShapeKind::Step { .. } => 2,
             _ => m,
         }
     }
@@ -627,6 +732,7 @@ impl Shape {
                 ..
             } => vec![EVERYWHERE],
             _ if self.is_filled() => vec![self.bounds()],
+            ShapeKind::Text { .. } | ShapeKind::Step { .. } => vec![self.bounds()],
             ShapeKind::Rect { x0, y0, x1, y1, .. } => {
                 let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
                 let (left, right) = (x0 - m, x1 + m);
@@ -710,6 +816,15 @@ impl Shape {
                 let within = |v: i32, lo: i32, hi: i32| v >= lo - t && v <= hi + t;
                 within(x, *x0, *x1) && within(y, *y0, *y1)
             }
+            ShapeKind::Text { .. } => {
+                let (x0, y0, x1, y1) = self.extent();
+                let t = tolerance;
+                (x0 - t..=x1 + t).contains(&x) && (y0 - t..=y1 + t).contains(&y)
+            }
+            ShapeKind::Step { at } => {
+                let (dx, dy) = ((x - at.0) as f32, (y - at.1) as f32);
+                (dx * dx + dy * dy).sqrt() <= (step_radius(self.width) + tolerance) as f32
+            }
         }
     }
 
@@ -736,7 +851,10 @@ impl Shape {
             ShapeKind::Line { a, b } | ShapeKind::Arrow { a, b } => {
                 vec![(Handle::End(false), *a), (Handle::End(true), *b)]
             }
-            ShapeKind::Pen { .. } | ShapeKind::Marker { .. } => Vec::new(),
+            ShapeKind::Pen { .. }
+            | ShapeKind::Marker { .. }
+            | ShapeKind::Text { .. }
+            | ShapeKind::Step { .. } => Vec::new(),
         }
     }
 
@@ -890,6 +1008,11 @@ impl Shape {
                 style: *style,
                 strength: *strength,
             },
+            ShapeKind::Text { at: a, text } => ShapeKind::Text {
+                at: at(*a),
+                text: text.clone(),
+            },
+            ShapeKind::Step { at: a } => ShapeKind::Step { at: at(*a) },
         };
         Shape {
             kind,
@@ -923,6 +1046,8 @@ impl Shape {
             ShapeKind::Pen { points } | ShapeKind::Marker { points } => {
                 points.len() < 2 || (x1 - x0 < 2 && y1 - y0 < 2)
             }
+            // An empty text is dropped when its typing ends instead.
+            ShapeKind::Text { .. } | ShapeKind::Step { .. } => false,
         }
     }
 
@@ -943,8 +1068,9 @@ impl Shape {
         }
     }
 
-    /// Draw the shape onto `pixmap` through `transform`.
-    fn draw_onto(&self, pixmap: &mut Pixmap, transform: Transform) {
+    /// Draw the shape onto `pixmap` through `transform`; a step shows
+    /// `number`.
+    fn draw_onto(&self, pixmap: &mut Pixmap, transform: Transform, number: u32) {
         let paint = self.paint();
         let polyline = |points: &[(i32, i32)]| {
             let (&first, rest) = points.split_first()?;
@@ -1040,7 +1166,46 @@ impl Shape {
             }
             // Drawn from what is under them, by `rasterize`.
             ShapeKind::Redact { .. } => {}
+            ShapeKind::Text { at, .. } => {
+                if let Some(layout) = self.layout() {
+                    let origin = (at.0 as f32, at.1 as f32);
+                    lettering::draw(&layout, origin, &paint, pixmap, transform);
+                }
+            }
+            ShapeKind::Step { at } => {
+                let r = step_radius(self.width) as f32;
+                let (cx, cy) = (at.0 as f32, at.1 as f32);
+                if let Some(circle) = PathBuilder::from_circle(cx, cy, r) {
+                    pixmap.fill_path(&circle, &paint, FillRule::Winding, transform, None);
+                }
+                let digits = number.to_string();
+                let mut layout = lettering::layout(&digits, r * 1.3);
+                // Wide numbers shrink to fit.
+                let fit = 1.3 * r / (layout.extent.2 - layout.extent.0).max(1.0);
+                if fit < 1.0 {
+                    layout = lettering::layout(&digits, r * 1.3 * fit);
+                }
+                let Some((x0, y0, x1, y1)) = layout.ink else {
+                    return;
+                };
+                let origin = (cx - (x0 + x1) / 2.0, cy - (y0 + y1) / 2.0);
+                let mut ink = Paint::default();
+                ink.set_color(contrast(self.color));
+                ink.anti_alias = true;
+                lettering::draw(&layout, origin, &ink, pixmap, transform);
+            }
         }
+    }
+}
+
+/// Black on a light `color` (straight ARGB), white on a dark one.
+fn contrast(color: u32) -> Color {
+    let [_, r, g, b] = color.to_be_bytes();
+    let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+    if luma > 150.0 {
+        Color::BLACK
+    } else {
+        Color::WHITE
     }
 }
 
@@ -1342,8 +1507,8 @@ pub fn rasterize(
             pixmap.fill_rect(whole, &paint, Transform::identity(), Some(&mask));
         }
     }
-    for shape in shapes {
-        shape.draw_onto(pixmap, transform);
+    for (shape, number) in shapes.iter().zip(step_numbers(shapes)) {
+        shape.draw_onto(pixmap, transform, number.unwrap_or(0));
     }
 }
 
@@ -1410,13 +1575,19 @@ pub enum EditCommand {
     Delete,
     /// Leave the editor, dropping its shapes, to adjust the area again.
     Back,
+    /// Add a character, or a line for `\n`, to the text being typed.
+    Type(char),
+    /// Remove the last character of the text being typed.
+    Erase,
+    /// Stop typing the text.
+    FinishText,
 }
 
 /// The editor command a key gives: Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z
 /// redo, Delete and BackSpace remove the selected shape and Escape leaves.
 /// Without Ctrl, `a` `l` `r` `e` `p` `m` pick the arrow, line, rectangle,
-/// ellipse, pen and marker, `x` `b` `s` the pixelate, blur and spotlight
-/// boxes, `f` toggles fill, `c` and Shift+C step the
+/// ellipse, pen and marker, `t` `n` the text and numbered steps, `x` `b`
+/// `s` the pixelate, blur and spotlight boxes, `f` toggles fill, `c` and Shift+C step the
 /// colour, `[` and `]` the width, and `w` cycles widths.
 pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> {
     let tool = |tool| Some(EditCommand::Tool(tool));
@@ -1433,6 +1604,8 @@ pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> 
         Keysym::e | Keysym::E => tool(Tool::Ellipse),
         Keysym::p | Keysym::P => tool(Tool::Pen),
         Keysym::m | Keysym::M => tool(Tool::Marker),
+        Keysym::t | Keysym::T => tool(Tool::Text),
+        Keysym::n | Keysym::N => tool(Tool::Step),
         Keysym::x | Keysym::X => tool(Tool::Pixelate),
         Keysym::b | Keysym::B => tool(Tool::Blur),
         Keysym::s | Keysym::S => tool(Tool::Spotlight),
@@ -1448,8 +1621,28 @@ pub fn edit_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<EditCommand> 
 }
 
 /// What a key does while the editor is open: an editor command, Return
-/// captures with the shapes, and `None` swallows every other key.
-pub fn session_key(keysym: Keysym, modifiers: KeyModifiers) -> Option<SessionCommand> {
+/// captures with the shapes, and `None` swallows every other key.  While a
+/// text is `typing`, keys type into it instead: Return starts a line,
+/// BackSpace erases, Escape finishes; only the undo and redo keys keep
+/// their meaning.
+pub fn session_key(
+    keysym: Keysym,
+    modifiers: KeyModifiers,
+    typing: bool,
+) -> Option<SessionCommand> {
+    if typing {
+        let command = match keysym {
+            Keysym::z | Keysym::Z | Keysym::y | Keysym::Y if modifiers.ctrl => {
+                edit_key(keysym, modifiers)?
+            }
+            _ if modifiers.ctrl || modifiers.alt => return None,
+            Keysym::Return | Keysym::KP_Enter => EditCommand::Type('\n'),
+            Keysym::BackSpace => EditCommand::Erase,
+            Keysym::Escape => EditCommand::FinishText,
+            _ => EditCommand::Type(keysym.key_char().filter(|c| !c.is_control())?),
+        };
+        return Some(SessionCommand::Edit(command));
+    }
     match edit_key(keysym, modifiers) {
         Some(command) => Some(SessionCommand::Edit(command)),
         None => (keysym == Keysym::Return).then_some(SessionCommand::Capture),
@@ -1527,6 +1720,8 @@ pub struct Editor {
     /// The strength slider follows the tool, picked after the selection,
     /// rather than the selected box.
     slider_follows_tool: bool,
+    /// The text being typed, and what to undo to once it is done.
+    typing: Option<(usize, Vec<Shape>)>,
 }
 
 /// Every shape rasterized onto the whole on-screen area of the crop.
@@ -1561,6 +1756,7 @@ impl Editor {
             redactor: RefCell::new(None),
             restrength: None,
             slider_follows_tool: true,
+            typing: None,
         }
     }
 
@@ -1650,6 +1846,11 @@ impl Editor {
         self.drag.is_some()
     }
 
+    /// Keys type into a text.
+    pub fn is_typing(&self) -> bool {
+        self.typing.is_some()
+    }
+
     #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -1715,6 +1916,8 @@ impl Editor {
                     .with_strength(self.tools.strengths.get(style))
             }
             Tool::Spotlight => Shape::redact(start, constrain(square), Redaction::Spotlight),
+            Tool::Text => Shape::text(start, "", color, width),
+            Tool::Step => Shape::step(start, color, width),
         }
     }
 
@@ -1765,6 +1968,7 @@ impl Editor {
         if self.drag.is_some() {
             self.cancel_drag();
         }
+        self.finish_text();
         let point = self.clamp_point(point);
         self.pending = Some(self.shapes.clone());
         if let (Some(index), Some(handle)) = (self.selected, self.handle_at(point)) {
@@ -1878,6 +2082,20 @@ impl Editor {
         let (Some(drag), Some(before)) = (self.drag.take(), self.pending.take()) else {
             return;
         };
+        if let (
+            Drag::Drawing { .. },
+            Some(Shape {
+                kind: ShapeKind::Text { .. },
+                ..
+            }),
+        ) = (&drag, self.shapes.last())
+        {
+            // A step to undo once it is typed.
+            let index = self.shapes.len() - 1;
+            self.select(Some(index));
+            self.typing = Some((index, before));
+            return;
+        }
         let keep = match drag {
             Drag::Drawing { .. } => match self.shapes.last() {
                 Some(shape) if shape.is_degenerate() => {
@@ -1887,7 +2105,10 @@ impl Editor {
                     false
                 }
                 Some(shape) => {
-                    if !matches!(shape.kind, ShapeKind::Pen { .. } | ShapeKind::Marker { .. }) {
+                    if !matches!(
+                        shape.kind,
+                        ShapeKind::Pen { .. } | ShapeKind::Marker { .. } | ShapeKind::Step { .. }
+                    ) {
                         self.select(Some(self.shapes.len() - 1));
                     }
                     true
@@ -1919,7 +2140,16 @@ impl Editor {
             EditCommand::Redo => return self.redo(),
             EditCommand::Delete => return self.delete_selected(),
             EditCommand::Back => return false,
+            EditCommand::Type(ch) => {
+                return self.edit_text(|text| {
+                    text.push(ch);
+                    true
+                });
+            }
+            EditCommand::Erase => return self.edit_text(|text| text.pop().is_some()),
+            EditCommand::FinishText => return self.finish_text(),
             EditCommand::Tool(tool) => {
+                self.finish_text();
                 self.tools.tool = tool;
                 self.slider_follows_tool = true;
             }
@@ -1953,11 +2183,70 @@ impl Editor {
                 return changed || self.tools != before;
             }
         }
+        // The text being typed takes the new colour and size.
+        if let Some((index, _)) = self.typing {
+            let (color, width) = (self.tools.color, self.tools.width);
+            let shape = &self.shapes[index];
+            if (shape.color, shape.width) != (color, width) {
+                let old = shape.clone();
+                self.shapes[index].color = color;
+                self.shapes[index].width = width;
+                let damage: Vec<Rect> = old
+                    .damage()
+                    .into_iter()
+                    .chain(self.shapes[index].damage())
+                    .collect();
+                self.changed(damage);
+            }
+        }
         self.tools != before
+    }
+
+    /// Change the text being typed with `edit`, which tells whether it did.
+    fn edit_text(&mut self, edit: impl FnOnce(&mut String) -> bool) -> bool {
+        let Some((index, _)) = self.typing else {
+            return false;
+        };
+        let old = self.shapes[index].clone();
+        let ShapeKind::Text { text, .. } = &mut self.shapes[index].kind else {
+            return false;
+        };
+        if !edit(text) {
+            return false;
+        }
+        let damage: Vec<Rect> = old
+            .damage()
+            .into_iter()
+            .chain(self.shapes[index].damage())
+            .collect();
+        self.changed(damage);
+        true
+    }
+
+    /// Stop typing: the text is a step to undo, or gone if it is empty.
+    /// `false` when no text was being typed.
+    fn finish_text(&mut self) -> bool {
+        let Some((index, before)) = self.typing.take() else {
+            return false;
+        };
+        self.select(None);
+        let empty =
+            matches!(&self.shapes[index].kind, ShapeKind::Text { text, .. } if text.is_empty());
+        // The caret goes.
+        let damage = self.shapes[index].damage();
+        if empty {
+            self.shapes.remove(index);
+        } else {
+            self.undo.push(before);
+            self.redo.clear();
+        }
+        self.changed(damage);
+        true
     }
 
     pub fn undo(&mut self) -> bool {
         self.cancel_drag();
+        self.finish_text();
         let Some(shapes) = self.undo.pop() else {
             return false;
         };
@@ -1968,6 +2257,7 @@ impl Editor {
 
     pub fn redo(&mut self) -> bool {
         self.cancel_drag();
+        self.finish_text();
         let Some(shapes) = self.redo.pop() else {
             return false;
         };
@@ -1978,6 +2268,10 @@ impl Editor {
 
     pub fn delete_selected(&mut self) -> bool {
         self.cancel_drag();
+        if let Some((_, before)) = self.typing.take() {
+            self.replace(before);
+            return true;
+        }
         let Some(index) = self.selected else {
             return false;
         };
@@ -1996,9 +2290,13 @@ impl Editor {
         let old = std::mem::replace(&mut self.shapes, shapes);
         let len = old.len().max(self.shapes.len());
         let mut rects = Vec::new();
+        // Past the first change the steps can show other numbers.
+        let mut renumbered = false;
         for i in 0..len {
             let (a, b) = (old.get(i), self.shapes.get(i));
-            if a != b {
+            let is_step = |s: &Shape| matches!(s.kind, ShapeKind::Step { .. });
+            if a != b || (renumbered && (a.is_some_and(is_step) || b.is_some_and(is_step))) {
+                renumbered = true;
                 rects.extend(a.into_iter().chain(b).flat_map(Shape::damage));
             }
         }
@@ -2154,6 +2452,13 @@ impl Editor {
                 }
                 for y in edge.y0..edge.y1 {
                     pixels[y * width + edge.x0..y * width + edge.x1].fill(accent);
+                }
+            }
+            let caret = self.typing.as_ref().and(shape.caret());
+            let caret = caret.map(|caret| to_buffer(caret, annotations).intersect(&region));
+            if let Some(caret) = caret.filter(|caret| !caret.is_empty()) {
+                for y in caret.y0..caret.y1 {
+                    pixels[y * width + caret.x0..y * width + caret.x1].fill(accent);
                 }
             }
             for (_, point) in shape.handles() {
@@ -2432,12 +2737,13 @@ mod tests {
     }
 
     #[test]
-    fn a_drawn_box_or_line_stays_selected_and_a_stroke_does_not() {
+    fn a_drawn_box_line_or_text_stays_selected_and_a_stroke_or_step_does_not() {
         for tool in Tool::ALL {
             let mut editor = editor();
             editor.apply(EditCommand::Tool(tool));
             draw(&mut editor, (50, 50), (150, 120));
-            let freehand = matches!(tool, Tool::Pen | Tool::Marker);
+            // A step is placed by a click, so it is not held either.
+            let freehand = matches!(tool, Tool::Pen | Tool::Marker | Tool::Step);
             assert_eq!(editor.selected(), (!freehand).then_some(0), "{tool:?}");
         }
     }
@@ -2754,6 +3060,9 @@ mod tests {
             Shape::arrow((5, 35), (50, 8), 0xffff_ffff, 2),
             Shape::pen(vec![(3, 3), (12, 20), (25, 6), (44, 33)], 0xff80_00ff, 3),
             Shape::marker(vec![(0, 18), (30, 22), (60, 18)], 0xffff_ff00, 3),
+            Shape::text((3, 2), "Ab\ncd", 0xff00_80ff, 3),
+            Shape::step((45, 25), RED, 2),
+            Shape::step((20, 32), 0xffff_ffff, 1),
         ];
         let mut editor = Editor::new((60, 40), 6);
         editor.shapes.extend(shapes);
@@ -2982,6 +3291,60 @@ mod tests {
     }
 
     #[test]
+    fn a_repaint_clear_of_the_caret_leaves_it_alone() {
+        let (w, h) = (400usize, 300usize);
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((50, 60));
+        editor.release((50, 60));
+        type_text(&mut editor, "Hi");
+        let a = Annotations {
+            rect: Rect::new(0, 0, w, h),
+            crop: (w as u32, h as u32),
+            revision: editor.revision(),
+        };
+        let mut px = vec![0u32; w * h];
+        // Overlaps the text's frame, not its caret.
+        let clip = Rect::new(0, 0, 52, 300);
+        editor.draw(&mut px, w, h, &a, clip, 0xff0a_84ff);
+        assert!(px.iter().enumerate().all(|(i, &p)| p == 0 || i % w < 52));
+    }
+
+    #[test]
+    #[ignore = "times keystrokes into a text against their budget; run with --release"]
+    fn a_keystroke_into_a_text_fits_its_budget() {
+        let (w, h) = (3840usize, 2160usize);
+        let mut editor = Editor::new((w as u32, h as u32), 6);
+        for i in 0..20 {
+            let at = (100 + 150 * i, 200);
+            draw(&mut editor, at, (at.0 + 120, at.1 + 400));
+        }
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((200, 900));
+        editor.release((200, 900));
+        let mut px = vec![0u32; w * h];
+        let mut times = Vec::new();
+        for c in "The quick brown fox jumps over the lazy dog\nand types on".chars() {
+            let rev = editor.revision();
+            let start = std::time::Instant::now();
+            editor.apply(EditCommand::Type(c));
+            let a = Annotations {
+                rect: Rect::new(0, 0, w, h),
+                crop: (w as u32, h as u32),
+                revision: editor.revision(),
+            };
+            for rect in editor.damage_since(rev).unwrap() {
+                editor.draw(&mut px, w, h, &a, to_buffer(rect, &a), 0xff0a_84ff);
+            }
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let p95 = times[times.len() * 95 / 100];
+        eprintln!("{w}×{h} keystroke p95: {p95:?}");
+        assert!(p95 <= std::time::Duration::from_millis(16), "took {p95:?}");
+    }
+
+    #[test]
     fn without_a_backdrop_a_redaction_shows_opaque() {
         let editor = {
             let mut e = Editor::new((60, 40), 6);
@@ -3171,23 +3534,23 @@ mod tests {
         };
         let none = KeyModifiers::default();
         assert_eq!(
-            session_key(Keysym::z, ctrl),
+            session_key(Keysym::z, ctrl, false),
             Some(SessionCommand::Edit(EditCommand::Undo))
         );
         assert_eq!(
-            session_key(Keysym::Escape, none),
+            session_key(Keysym::Escape, none, false),
             Some(SessionCommand::Edit(EditCommand::Back))
         );
         assert_eq!(
-            session_key(Keysym::Return, none),
+            session_key(Keysym::Return, none, false),
             Some(SessionCommand::Capture)
         );
-        assert_eq!(session_key(Keysym::space, none), None);
+        assert_eq!(session_key(Keysym::space, none, false), None);
         assert_eq!(
-            session_key(Keysym::e, none),
+            session_key(Keysym::e, none, false),
             Some(SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse)))
         );
-        assert_eq!(session_key(Keysym::q, none), None);
+        assert_eq!(session_key(Keysym::q, none, false), None);
     }
 
     #[test]
@@ -3537,5 +3900,304 @@ mod tests {
         // No palette leaves the default.
         let editor = Editor::new((10, 10), 1).with_palette(Vec::new());
         assert_eq!(editor.tools().color, DEFAULT_COLOR);
+    }
+
+    /// Type `text` into the editor, a key at a time.
+    fn type_text(editor: &mut Editor, text: &str) {
+        for ch in text.chars() {
+            assert!(editor.apply(EditCommand::Type(ch)), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn keys_type_into_the_text_being_written() {
+        let none = KeyModifiers::default();
+        let ctrl = KeyModifiers { ctrl: true, ..none };
+        let shift = KeyModifiers {
+            shift: true,
+            ..none
+        };
+        let typing = |key, modifiers| session_key(key, modifiers, true);
+        let edit = |command| Some(SessionCommand::Edit(command));
+        // Letters type, rather than pick a tool.
+        assert_eq!(typing(Keysym::a, none), edit(EditCommand::Type('a')));
+        assert_eq!(typing(Keysym::A, shift), edit(EditCommand::Type('A')));
+        assert_eq!(typing(Keysym::_1, none), edit(EditCommand::Type('1')));
+        assert_eq!(typing(Keysym::space, none), edit(EditCommand::Type(' ')));
+        assert_eq!(
+            typing(Keysym::bracketleft, none),
+            edit(EditCommand::Type('['))
+        );
+        // Return starts a new line rather than capturing; Escape finishes.
+        assert_eq!(typing(Keysym::Return, none), edit(EditCommand::Type('\n')));
+        assert_eq!(typing(Keysym::BackSpace, none), edit(EditCommand::Erase));
+        assert_eq!(typing(Keysym::Escape, none), edit(EditCommand::FinishText));
+        // The history keys still work; other keys do nothing.
+        assert_eq!(typing(Keysym::z, ctrl), edit(EditCommand::Undo));
+        assert_eq!(typing(Keysym::a, ctrl), None);
+        assert_eq!(typing(Keysym::Left, none), None);
+        // Not typing, the same keys do what they always did.
+        assert_eq!(
+            session_key(Keysym::t, none, false),
+            edit(EditCommand::Tool(Tool::Text))
+        );
+        assert_eq!(
+            session_key(Keysym::n, none, false),
+            edit(EditCommand::Tool(Tool::Step))
+        );
+        assert_eq!(
+            session_key(Keysym::Return, none, false),
+            Some(SessionCommand::Capture)
+        );
+    }
+
+    #[test]
+    fn a_click_with_the_text_tool_starts_typing_there() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        assert!(!editor.is_typing());
+        editor.press((50, 60));
+        editor.release((50, 60));
+        assert!(editor.is_typing());
+        type_text(&mut editor, "Hi");
+        assert_eq!(
+            editor.shapes()[0].kind,
+            ShapeKind::Text {
+                at: (50, 60),
+                text: "Hi".into()
+            }
+        );
+        assert_eq!(editor.shapes()[0].color, RED);
+        assert!(editor.apply(EditCommand::Erase));
+        assert!(editor.apply(EditCommand::FinishText));
+        assert!(!editor.is_typing());
+        assert_eq!(
+            editor.shapes()[0].kind,
+            ShapeKind::Text {
+                at: (50, 60),
+                text: "H".into()
+            }
+        );
+        // Not typing, the text keys do nothing.
+        assert!(!editor.apply(EditCommand::Type('x')));
+        assert!(!editor.apply(EditCommand::Erase));
+    }
+
+    #[test]
+    fn text_bounds_grow_with_its_characters_lines_and_size() {
+        let bounds = |text: &str, width| Shape::text((10, 20), text, RED, width).bounds();
+        let one = bounds("a", DEFAULT_WIDTH);
+        let more = bounds("abcd", DEFAULT_WIDTH);
+        assert!(more.x1 > one.x1);
+        assert_eq!((more.y0, more.y1), (one.y0, one.y1));
+        // Each line adds a line's height, and the widest line sets the width.
+        let two = bounds("abcd\na", DEFAULT_WIDTH);
+        let line = (one.y1 - one.y0) as f32;
+        let grown = (two.y1 - two.y0) as f32;
+        assert!(grown > line * 1.6 && grown < line * 2.4, "{line} {grown}");
+        assert_eq!(two.x1, more.x1);
+        // The top left corner is where it was placed.
+        assert!(one.x0 <= 10 && one.x0 >= 7 && one.y0 <= 20 && one.y0 >= 17);
+        // A wider stroke writes larger.
+        let big = bounds("a", DEFAULT_WIDTH * 4);
+        assert!(big.y1 - big.y0 > 2 * (one.y1 - one.y0));
+        // Even with nothing typed it has a line's height, for the caret.
+        let empty = bounds("", DEFAULT_WIDTH);
+        assert_eq!(empty.y1 - empty.y0, one.y1 - one.y0);
+    }
+
+    #[test]
+    fn a_typed_text_is_one_undo_step_and_an_empty_one_is_dropped() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((20, 20));
+        editor.release((20, 20));
+        type_text(&mut editor, "one\ntwo");
+        editor.apply(EditCommand::FinishText);
+        assert_eq!(editor.shapes().len(), 1);
+        assert!(editor.undo());
+        assert!(editor.shapes().is_empty());
+        assert!(!editor.can_undo());
+        assert!(editor.redo());
+        assert_eq!(editor.shapes().len(), 1);
+        // Placed, left empty: gone, with nothing to undo.
+        let mut editor = self::editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((20, 20));
+        editor.release((20, 20));
+        assert_eq!(editor.shapes().len(), 1);
+        editor.apply(EditCommand::FinishText);
+        assert!(editor.shapes().is_empty());
+        assert!(!editor.can_undo());
+    }
+
+    #[test]
+    fn a_click_elsewhere_finishes_the_text_and_starts_another() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((20, 20));
+        editor.release((20, 20));
+        type_text(&mut editor, "first");
+        editor.press((200, 200));
+        editor.release((200, 200));
+        assert!(editor.is_typing());
+        type_text(&mut editor, "second");
+        editor.apply(EditCommand::FinishText);
+        assert_eq!(editor.shapes().len(), 2);
+        // Each text is its own step.
+        assert!(editor.undo());
+        assert_eq!(editor.shapes().len(), 1);
+        // Undo while typing drops the text being typed, and only it.
+        editor.press((100, 250));
+        editor.release((100, 250));
+        type_text(&mut editor, "third");
+        assert!(editor.undo());
+        assert!(!editor.is_typing());
+        assert_eq!(editor.shapes().len(), 1);
+    }
+
+    #[test]
+    fn the_wheel_resizes_the_text_being_typed() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((20, 20));
+        editor.release((20, 20));
+        type_text(&mut editor, "Hi");
+        let before = editor.shapes()[0].bounds();
+        let revision = editor.revision();
+        for _ in 0..4 {
+            assert!(editor.apply(EditCommand::Wider));
+        }
+        assert_eq!(editor.shapes()[0].width, DEFAULT_WIDTH + 4);
+        let after = editor.shapes()[0].bounds();
+        assert!(after.y1 - after.y0 > before.y1 - before.y0);
+        // What it covered and covers now are repainted.
+        let damage = editor.damage_since(revision).unwrap();
+        for rect in [before, after] {
+            assert!(
+                damage.iter().any(|d| d.intersect(&rect) == rect),
+                "{rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_repaints_the_text() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Text));
+        editor.press((20, 20));
+        editor.release((20, 20));
+        type_text(&mut editor, "ab");
+        let revision = editor.revision();
+        type_text(&mut editor, "cdef");
+        let bounds = editor.shapes()[0].bounds();
+        let damage = editor.damage_since(revision).unwrap();
+        assert!(damage.iter().any(|d| d.intersect(&bounds) == bounds));
+    }
+
+    #[test]
+    fn each_click_places_the_next_step_and_a_delete_renumbers() {
+        let mut editor = editor();
+        editor.apply(EditCommand::Tool(Tool::Step));
+        for x in [40, 120, 200] {
+            editor.press((x, 50));
+            editor.release((x, 50));
+        }
+        // A rectangle between them does not count.
+        editor.apply(EditCommand::Tool(Tool::Rect));
+        draw(&mut editor, (10, 150), (60, 200));
+        editor.apply(EditCommand::Tool(Tool::Step));
+        editor.press((300, 50));
+        editor.release((300, 50));
+        assert_eq!(
+            step_numbers(editor.shapes()),
+            [Some(1), Some(2), Some(3), None, Some(4)]
+        );
+        assert_eq!(editor.shapes()[0].kind, ShapeKind::Step { at: (40, 50) });
+        // Delete the second: the ones after it move up one.
+        editor.press((120, 50));
+        editor.release((120, 50));
+        assert_eq!(editor.selected(), Some(1));
+        let revision = editor.revision();
+        assert!(editor.delete_selected());
+        assert_eq!(
+            step_numbers(editor.shapes()),
+            [Some(1), Some(2), None, Some(3)]
+        );
+        // The renumbered steps are repainted.
+        let damage = editor.damage_since(revision).unwrap();
+        for index in [1, 3] {
+            let bounds = editor.shapes()[index].bounds();
+            assert!(
+                damage.iter().any(|d| d.intersect(&bounds) == bounds),
+                "{index}"
+            );
+        }
+        assert!(editor.undo());
+        assert_eq!(step_numbers(editor.shapes()).iter().flatten().count(), 4);
+    }
+
+    #[test]
+    fn a_step_is_a_circle_hit_inside_it() {
+        let step = Shape::step((100, 100), RED, DEFAULT_WIDTH);
+        let r = step_radius(DEFAULT_WIDTH);
+        assert!(step.hit((100, 100), 0));
+        assert!(step.hit((100 + r - 1, 100), 0));
+        assert!(!step.hit((100 + r + 4, 100 + r + 4), 0));
+        let b = step.bounds();
+        assert!(b.x0 as i32 <= 100 - r && b.x1 as i32 >= 100 + r);
+        assert!(step_radius(DEFAULT_WIDTH * 2) > r);
+    }
+
+    #[test]
+    fn text_and_steps_draw_inside_their_bounds() {
+        for shape in [
+            Shape::text((10, 10), "Wg\nQ!", RED, 8),
+            Shape::step((60, 60), RED, 8),
+        ] {
+            let mut pixmap = Pixmap::new(160, 160).unwrap();
+            rasterize(
+                std::slice::from_ref(&shape),
+                &mut pixmap,
+                Transform::identity(),
+                None,
+            );
+            let b = shape.bounds();
+            let mut inside = 0;
+            for (i, px) in pixmap.pixels().iter().enumerate() {
+                if px.alpha() == 0 {
+                    continue;
+                }
+                let (x, y) = (i % 160, i / 160);
+                assert!(
+                    (b.x0..b.x1).contains(&x) && (b.y0..b.y1).contains(&y),
+                    "{shape:?} paints ({x}, {y}) outside {b:?}"
+                );
+                inside += 1;
+            }
+            assert!(inside > 50, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_steps_number_shows_in_a_contrasting_colour() {
+        for color in [RED, 0xffff_ffff, 0xff00_0000, 0xffff_cc00] {
+            let mut pixmap = Pixmap::new(80, 80).unwrap();
+            let step = Shape::step((40, 40), color, 8);
+            rasterize(&[step], &mut pixmap, Transform::identity(), None);
+            let [_, r, g, b] = color.to_be_bytes();
+            let fill = (r, g, b);
+            // Some pixels near the middle are not the circle's colour.
+            let centre = pixmap.pixel(40, 40).unwrap().demultiply();
+            let off = (32..48)
+                .flat_map(|y| (32..48).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = pixmap.pixel(x, y).unwrap().demultiply();
+                    let d = |a: u8, b: u8| a.abs_diff(b) as u32;
+                    d(p.red(), fill.0) + d(p.green(), fill.1) + d(p.blue(), fill.2) > 200
+                })
+                .count();
+            assert!(off > 10, "{color:08x}: {off} {centre:?}");
+        }
     }
 }
