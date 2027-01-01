@@ -1,6 +1,6 @@
 [package]
 name = "crabture"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2024"
 description = "Standalone Linux screenshot tool — no external dependencies required. Supports X11 and Wayland."
 license = "GPL-3.0-only"
@@ -52,7 +52,7 @@ x11rb = { version = "0.13", features = ["image", "randr", "xfixes"] }
 # the XDG portal path in xcap which crops to logical resolution).
 libwayshot-xcap = "0.3"
 # memfd for the screencopy frames (already in the tree through the above).
-rustix = { version = "1", features = ["fs", "event", "time"] }
+rustix = { version = "1", features = ["fs", "event", "time", "process"] }
 
 # Pure-Rust 2D rendering for the macOS-style toolbar: anti-aliased shapes
 # (tiny-skia), SVG icon rasterization (resvg/usvg), and text (ab_glyph).
