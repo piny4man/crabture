@@ -9,6 +9,7 @@
 //! The pointer and the keyboard are grabbed on the root window, so input
 //! arrives in root coordinates no matter which window it is over.
 
+pub(crate) mod pin;
 mod ui;
 
 pub use ui::{Outcome, Purpose};

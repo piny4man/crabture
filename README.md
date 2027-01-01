@@ -13,6 +13,7 @@ Standalone Linux screenshot tool written in Rust. No external dependencies requi
 - **Region capture** — specify exact coordinates (`x,y,WxH`)
 - **Interactive area selection** — click and drag with visual overlay feedback
 - **Annotations** — draw arrows, lines, rectangles, ellipses, pen strokes and highlighter marks on the selected area before it is copied or saved
+- **Pin to screen** — float a capture above every window, to move, zoom, copy or save later
 - **Interactive TUI** — optional guided menu for timing, target, and save method
 - **Multi-monitor support** — list and capture any connected monitor
 - **Clipboard support** — copy screenshots directly to the clipboard
@@ -173,10 +174,22 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - `M`: Show or hide the loupe for the rest of the session.
 - `G`: Toggle crosshair guides: a full-width and a full-height line through the pointer while selecting an area, on every monitor the pointer lines up with. The choice is saved, even if you cancel.
 - `X`: Copy the color under the loupe's center to the clipboard as `#rrggbb` and close.
+- `F3` or `PIN`: Capture the current target and pin it to the screen instead of copying or saving it. In the editor, `F3` pins the annotated area. See [Pins](#pins).
 - `Enter`: Confirm the current mode's target.
 - `Escape`, right-click, or `CANCEL`: Exit without writing files or changing the clipboard.
 
 `crabture --pick-color` freezes the screen and shows only the loupe, over an undimmed screen without the pointer drawn in. Click, `X`, or `Enter` picks the color under the loupe's center: crabture prints it to stdout as `#rrggbb`, copies it, and sends a "Color copied" notification. With `--no-copy` it only prints. `Escape` or right-click cancels with a nonzero exit status and prints nothing.
+
+## Pins
+
+A pin is a capture floating above every window, framed in the appearance's accent colour. An area pin first shows exactly over the pixels it came from, a full-screen pin over its monitor, and a window pin in the middle of the window's monitor.
+
+- Drag it to move it.
+- The mouse wheel zooms in and out around the pointer; `+`, `-` zoom around its middle and `0` goes back to its real size (25% to 800%).
+- `Ctrl+C` copies the capture and `Ctrl+S` saves it, where and how a capture would be saved.
+- `Escape`, a double-click or a middle click closes it.
+
+Every pin on a desktop lives in one background process, which exits when the last pin closes. A pin is for one capture only: the toolbar's output choice is not changed by it. On Wayland a pin is a layer-shell surface on the overlay layer and stays on the monitor it was captured on; zooming needs `wp_viewporter`. On X11 it is an undecorated window that asks the window manager to keep it above the others.
 
 ## Platform Notes
 
@@ -193,6 +206,7 @@ Direct capture commands save files by default. Add `--copy` to copy instead. If 
 - Scaling: verify area crops on 1x, integer-scaled, and fractional-scaled displays.
 - Multi-monitor: verify `SCREEN`/`F` captures the intended output and `--list-monitors` reports usable monitor identities.
 - Clipboard: verify copied images remain pasteable after the main `crabture` process exits.
+- Pins: on both Wayland and X11, at 1x and scaled, pin an area, a window and a full screen, and confirm the area pin covers its pixels exactly. Drag, zoom with the wheel and the keys, copy, save and close each pin (`Escape`, double-click, middle click), with several pins open at once.
 - Annotations: on both Wayland and X11, at 1x and scaled, draw with each tool (with and without `Shift` and fill, at several colours and widths), move and resize them by their frames and handles, delete, undo and redo shapes, then confirm the copied or saved image shows them exactly where the overlay did.
 
 ## Appearance
@@ -240,7 +254,7 @@ The same resolved font is used for toolbar measurement, drawing, and pointer hit
 
 ## Profiling
 
-Opt-in `hotpath` / `hotpath-alloc` cargo features report per-function timing and allocations, and `CRABTURE_PERF=1` prints open and input-to-present latencies. See [docs/hotpath-profiling.md](docs/hotpath-profiling.md) and the measured [findings](docs/hotpath-findings.md).
+Opt-in `hotpath` / `hotpath-alloc` cargo features report per-function timing and allocations, and `CRABTURE_PERF=1` prints open and input-to-present latencies, and `pin-to-present` from the pin action to the pin on screen. See [docs/hotpath-profiling.md](docs/hotpath-profiling.md) and the measured [findings](docs/hotpath-findings.md).
 
 ## License
 

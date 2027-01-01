@@ -20,11 +20,15 @@ pub struct WindowSelection {
     pub output_name: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OutputDestination {
+    #[default]
     Clipboard,
     Save,
     CopyAndSave,
+    /// Keep the capture on top of the screen in a pin (`F3`).  One capture
+    /// at a time: the output chip never cycles here and it is never stored.
+    Pin,
 }
 
 impl OutputDestination {
@@ -32,7 +36,7 @@ impl OutputDestination {
         match self {
             Self::Clipboard => Self::Save,
             Self::Save => Self::CopyAndSave,
-            Self::CopyAndSave => Self::Clipboard,
+            Self::CopyAndSave | Self::Pin => Self::Clipboard,
         }
     }
 
@@ -41,6 +45,7 @@ impl OutputDestination {
             Self::Clipboard => "clipboard",
             Self::Save => "save",
             Self::CopyAndSave => "copy_and_save",
+            Self::Pin => "pin",
         }
     }
 
@@ -209,11 +214,27 @@ pub enum SessionCommand {
     /// Copy a color picked with the loupe, as `#rrggbb`, and end the session.
     CopyColor(String),
     Capture,
+    /// Capture as `Capture` does, into a pin on top of the screen.
+    Pin,
     /// Open the annotation editor on the confirmed area.
     Annotate,
     /// A command for the annotation editor.
     Edit(crate::editor::EditCommand),
     Cancel,
+}
+
+impl SessionCommand {
+    /// This capture, sent to a pin instead of its output.  Anything else is
+    /// left as it is.
+    pub fn pinned(mut self) -> Self {
+        if let Self::CaptureArea(_, preferences)
+        | Self::CaptureWindow(_, preferences)
+        | Self::CaptureFullScreen(_, preferences) = &mut self
+        {
+            preferences.output = OutputDestination::Pin;
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -312,7 +333,9 @@ impl CaptureSession {
             SessionCommand::Cancel => SessionOutcome::Cancelled,
             // The overlay owns the editor: these never end the session.
             SessionCommand::Annotate | SessionCommand::Edit(_) => SessionOutcome::Continue,
-            SessionCommand::Capture => SessionOutcome::Unsupported(self.unsupported_message()),
+            SessionCommand::Capture | SessionCommand::Pin => {
+                SessionOutcome::Unsupported(self.unsupported_message())
+            }
         }
     }
 
@@ -331,6 +354,55 @@ impl CaptureSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinning_sends_a_capture_to_a_pin_instead_of_its_output() {
+        let preferences = GraphicalPreferences {
+            output: OutputDestination::Save,
+            ..GraphicalPreferences::default()
+        };
+        let pinned = GraphicalPreferences {
+            output: OutputDestination::Pin,
+            ..preferences
+        };
+        let area = AreaSelection {
+            rect: (1, 2, 30, 40),
+            surface_size: (100, 100),
+            output_name: Some("DP-1".into()),
+            annotations: Vec::new(),
+        };
+        assert_eq!(
+            SessionCommand::CaptureArea(area.clone(), preferences).pinned(),
+            SessionCommand::CaptureArea(area, pinned)
+        );
+        let screen = FullScreenSelection { output_name: None };
+        assert_eq!(
+            SessionCommand::CaptureFullScreen(screen.clone(), preferences).pinned(),
+            SessionCommand::CaptureFullScreen(screen, pinned)
+        );
+        let window = WindowSelection {
+            point: (5, 5),
+            surface_size: (100, 100),
+            output_name: None,
+        };
+        assert_eq!(
+            SessionCommand::CaptureWindow(window.clone(), preferences).pinned(),
+            SessionCommand::CaptureWindow(window, pinned)
+        );
+        // With nothing to capture yet, there is nothing to pin.
+        assert_eq!(SessionCommand::Capture.pinned(), SessionCommand::Capture);
+    }
+
+    #[test]
+    fn the_output_chip_never_cycles_to_pin() {
+        let mut output = OutputDestination::Clipboard;
+        for _ in 0..6 {
+            output = output.next();
+            assert_ne!(output, OutputDestination::Pin);
+        }
+        assert_eq!(OutputDestination::Pin.next(), OutputDestination::Clipboard);
+        assert_eq!(OutputDestination::from_str("pin"), None);
+    }
 
     #[test]
     fn exposes_phase_one_toolbar_controls() {

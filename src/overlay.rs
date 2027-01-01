@@ -358,6 +358,7 @@ pub(crate) fn shortcut_session_command(
         Keysym::p | Keysym::P => Some(SessionCommand::SetFormat(preferences.format.next())),
         Keysym::c | Keysym::C => Some(SessionCommand::SetCursor(!preferences.cursor)),
         Keysym::g | Keysym::G => Some(SessionCommand::SetGuides(!preferences.guides)),
+        Keysym::F3 => Some(SessionCommand::Pin),
         _ => None,
     }
 }
@@ -731,7 +732,7 @@ impl PerfState {
 /// left over kept in `accumulated` for the next event.  A notch is 120
 /// high-resolution units, else one discrete step, else 10 pixels of a
 /// touchpad's travel.
-fn wheel_steps(accumulated: &mut f64, vertical: AxisScroll) -> i32 {
+pub(crate) fn wheel_steps(accumulated: &mut f64, vertical: AxisScroll) -> i32 {
     let notches = if vertical.value120 != 0 {
         f64::from(vertical.value120) / 120.0
     } else if vertical.discrete != 0 {
@@ -1447,6 +1448,14 @@ impl OverlayState {
             SessionCommand::Capture => {
                 self.hud_result = Some(self.capture_or_error_command());
                 self.exit = true;
+            }
+            SessionCommand::Pin => {
+                let command = self.capture_or_error_command().pinned();
+                // Nothing chosen yet: nothing to pin.
+                if command != SessionCommand::Capture {
+                    self.hud_result = Some(command);
+                    self.exit = true;
+                }
             }
             SessionCommand::Cancel => {
                 self.cancelled = true;
@@ -4015,6 +4024,10 @@ mod tests {
         assert_eq!(
             shortcut_session_command(Keysym::o, None, preferences),
             Some(SessionCommand::SetOutput(OutputDestination::CopyAndSave))
+        );
+        assert_eq!(
+            shortcut_session_command(Keysym::F3, None, preferences),
+            Some(SessionCommand::Pin)
         );
     }
 

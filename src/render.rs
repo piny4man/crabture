@@ -142,6 +142,7 @@ fn output_value(output: OutputDestination) -> &'static str {
         OutputDestination::Clipboard => "Copy",
         OutputDestination::Save => "Save",
         OutputDestination::CopyAndSave => "Copy + Save",
+        OutputDestination::Pin => "Pin",
     }
 }
 
@@ -337,6 +338,13 @@ pub fn toolbar_layout(
     }
     specs.push(action(
         font,
+        "Pin",
+        Hint::Key("f3"),
+        false,
+        SessionCommand::Pin,
+    ));
+    specs.push(action(
+        font,
         "Capture",
         Hint::Return,
         true,
@@ -448,6 +456,7 @@ pub fn editor_toolbar_layout(
     specs.push(edit("Undo", EditCommand::Undo));
     specs.push(edit("Redo", EditCommand::Redo));
     specs.push(edit("Delete", EditCommand::Delete));
+    let pin = action(font, "Pin", Hint::Key("f3"), false, SessionCommand::Pin);
     let done = action(font, "Done", Hint::Return, true, SessionCommand::Capture);
     let back = action(
         font,
@@ -456,7 +465,7 @@ pub fn editor_toolbar_layout(
         false,
         SessionCommand::Edit(EditCommand::Back),
     );
-    specs.extend([done, back].map(|(kind, w, _, command)| (kind, w, 4, command)));
+    specs.extend([pin, done, back].map(|(kind, w, _, command)| (kind, w, 4, command)));
     let row = place(specs, surface_w, surface_h);
     match tools.swatches {
         Some(swatches) => with_popover(row, &swatches, tools.color, surface_w, surface_h),
@@ -1545,7 +1554,7 @@ mod tests {
     #[test]
     fn layout_emits_expected_commands_in_order() {
         let layout = toolbar_layout(1920, 1080, prefs(), false, &appearance());
-        assert_eq!(layout.len(), 10);
+        assert_eq!(layout.len(), 11);
         assert_eq!(
             layout[0].command,
             SessionCommand::SetMode(CaptureMode::Area)
@@ -1560,8 +1569,9 @@ mod tests {
         );
         assert_eq!(layout[6].command, SessionCommand::SetCursor(true));
         assert_eq!(layout[7].command, SessionCommand::Annotate);
-        assert_eq!(layout[8].command, SessionCommand::Capture);
-        assert_eq!(layout[9].command, SessionCommand::Cancel);
+        assert_eq!(layout[8].command, SessionCommand::Pin);
+        assert_eq!(layout[9].command, SessionCommand::Capture);
+        assert_eq!(layout[10].command, SessionCommand::Cancel);
     }
 
     #[test]
@@ -1571,8 +1581,10 @@ mod tests {
             ..prefs()
         };
         let layout = toolbar_layout(1920, 1080, window, false, &appearance());
-        assert_eq!(layout.len(), 9);
+        assert_eq!(layout.len(), 10);
         assert!(layout.iter().all(|b| b.command != SessionCommand::Annotate));
+        // Any capture can be pinned.
+        assert!(layout.iter().any(|b| b.command == SessionCommand::Pin));
     }
 
     /// The editor row at `tools`, and its strength slider.
@@ -1693,6 +1705,7 @@ mod tests {
             SessionCommand::Edit(EditCommand::Undo),
             SessionCommand::Edit(EditCommand::Redo),
             SessionCommand::Edit(EditCommand::Delete),
+            SessionCommand::Pin,
             SessionCommand::Capture,
             SessionCommand::Edit(EditCommand::Back),
         ]);
@@ -1700,7 +1713,7 @@ mod tests {
         let groups: Vec<_> = layout.iter().map(|b| b.group).collect();
         assert_eq!(
             groups,
-            [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4]
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]
         );
         // Laid out left to right with a wider gap between groups.
         let gap = |i: usize| layout[i + 1].rect.0 - (layout[i].rect.0 + layout[i].rect.2);
