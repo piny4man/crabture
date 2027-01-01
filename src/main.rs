@@ -3,6 +3,7 @@ use arboard::{Clipboard, ImageData};
 use clap::Parser;
 use dialoguer::{Input, Select, theme::ColorfulTheme};
 use notify_rust::Notification;
+use std::os::unix::process::CommandExt;
 use std::{
     borrow::Cow,
     env,
@@ -17,6 +18,7 @@ use std::{
 use time::OffsetDateTime;
 use xcap::{Monitor, Window};
 
+mod after;
 mod appearance;
 mod editor;
 mod frame;
@@ -106,6 +108,10 @@ struct Cli {
     /// Internal: the process that shows pinned captures (do not use directly)
     #[arg(long = "__pin-host", hide = true)]
     pin_host: Option<PathBuf>,
+
+    /// Internal: runs the `after=` command for a saved file (do not use directly)
+    #[arg(long = "__after-save", hide = true)]
+    after_save: Option<PathBuf>,
 
     /// Profiling: open the graphical UI, exit once it is on screen, and
     /// capture nothing. See docs/hotpath-profiling.md.
@@ -228,6 +234,10 @@ fn main() -> Result<()> {
     }
     if let Some(ref path) = cli.pin_host {
         return pin::host(path);
+    }
+    if let Some(ref path) = cli.after_save {
+        run_after_save(path);
+        return Ok(());
     }
 
     if matches!(intent, CliIntent::ListMonitors) {
@@ -357,7 +367,7 @@ fn profile_scope(caller: &'static str) -> hotpath::HotpathGuard {
 }
 
 fn cli_intent(cli: &Cli) -> CliIntent {
-    if cli.clipboard_daemon.is_some() || cli.pin_host.is_some() {
+    if cli.clipboard_daemon.is_some() || cli.pin_host.is_some() || cli.after_save.is_some() {
         return CliIntent::Internal;
     }
     if cli.measure {
@@ -748,7 +758,10 @@ fn save_graphical_preferences(preferences: &GraphicalPreferences) -> Result<()> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("failed to create preferences directory")?;
     }
-    fs::write(path, serialize_graphical_preferences(preferences))
+    let after = fs::read_to_string(&path)
+        .ok()
+        .and_then(|contents| after_command(&contents));
+    fs::write(path, preferences_file(preferences, after.as_deref()))
         .context("failed to write preferences")
 }
 
@@ -767,6 +780,27 @@ fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String
         preferences.guides,
         preferences.quick.as_str(),
     )
+}
+
+/// The `after=` command in a preferences file, if it has a non-blank one.
+fn after_command(contents: &str) -> Option<String> {
+    contents
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "after")
+        .map(|(_, command)| command.trim())
+        .next_back()
+        .filter(|command| !command.is_empty())
+        .map(str::to_owned)
+}
+
+/// The preferences file for `preferences`, keeping the `after` command.
+fn preferences_file(preferences: &GraphicalPreferences, after: Option<&str>) -> String {
+    let mut contents = serialize_graphical_preferences(preferences);
+    if let Some(after) = after {
+        contents.push_str(&format!("after={after}\n"));
+    }
+    contents
 }
 
 fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
@@ -789,6 +823,8 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
             "cursor" => preferences.cursor = value.trim().parse().ok()?,
             "guides" => preferences.guides = value.trim().parse().ok()?,
             "quick" => preferences.quick = QuickMode::from_str(value.trim())?,
+            // Hand-written, and read on its own by `after_command`.
+            "after" => {}
             _ => return None,
         }
     }
@@ -1934,6 +1970,7 @@ fn save_screenshot(
         SaveHow::Save => {
             let path = save_to_file(img, shot_dir, format)?;
             notify("Screenshot saved", &format!("Saved to {}", path.display()));
+            spawn_after_save(&path);
         }
         SaveHow::CopyAndSave => {
             copy_to_clipboard(img)?;
@@ -1943,6 +1980,7 @@ fn save_screenshot(
                 "Screenshot saved & copied",
                 &format!("Saved to {}", path.display()),
             );
+            spawn_after_save(&path);
         }
     }
     Ok(())
@@ -1974,6 +2012,57 @@ fn copy_text_to_clipboard(text: &str) -> Result<()> {
 fn copy_picked_color(color: u32) {
     if let Err(err) = copy_text_to_clipboard(&loupe::hex(color)) {
         eprintln!("crabture: could not copy {}: {err:#}", loupe::hex(color));
+    }
+}
+
+/// Start the `after=` command for the file saved at `path`, if there is one,
+/// in a detached process: the capture is already saved and copied, so this
+/// process can exit at once.  A failure to start is only reported.
+fn spawn_after_save(path: &Path) {
+    let configured = fs::read_to_string(preferences_path())
+        .ok()
+        .and_then(|contents| after_command(&contents));
+    if configured.is_none() {
+        return;
+    }
+    let started = env::current_exe().and_then(|exe| {
+        process::Command::new(exe)
+            .arg("--__after-save")
+            .arg(path)
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .process_group(0)
+            .spawn()
+    });
+    if let Err(err) = started {
+        eprintln!("crabture: could not start the after-save command: {err}");
+    }
+}
+
+/// `--__after-save <file>`: run the `after=` command for `file`, copy a URL
+/// it prints, and report what happened.
+fn run_after_save(file: &Path) {
+    let Some(template) = fs::read_to_string(preferences_path())
+        .ok()
+        .and_then(|contents| after_command(&contents))
+    else {
+        return;
+    };
+    match after::run(&after::command_line(&template, file), after::TIMEOUT) {
+        after::Outcome::Url(url) => match copy_text_to_clipboard(&url) {
+            Ok(()) => notify("Link copied", &url),
+            Err(err) => notify(
+                "After-save command",
+                &format!("Could not copy {url}: {err:#}"),
+            ),
+        },
+        after::Outcome::Done => {}
+        after::Outcome::Failed(reason) => notify("After-save command failed", &reason),
+        after::Outcome::TimedOut => notify(
+            "After-save command timed out",
+            &format!("Stopped after {} seconds", after::TIMEOUT.as_secs()),
+        ),
     }
 }
 
@@ -3008,6 +3097,42 @@ mod tests {
         assert_eq!(
             parse_graphical_preferences(&serialize_graphical_preferences(&preferences)),
             Some(preferences)
+        );
+    }
+
+    #[test]
+    fn the_after_command_is_read_and_kept_when_preferences_are_rewritten() {
+        let hand_edited = format!(
+            "{}after = curl -s -F file=@{{file}} https://0x0.st \n",
+            serialize_graphical_preferences(&GraphicalPreferences::default())
+        );
+        assert_eq!(
+            parse_graphical_preferences(&hand_edited),
+            Some(GraphicalPreferences::default())
+        );
+        let after = after_command(&hand_edited);
+        assert_eq!(
+            after.as_deref(),
+            Some("curl -s -F file=@{file} https://0x0.st")
+        );
+
+        let changed = GraphicalPreferences {
+            output: OutputDestination::Save,
+            ..GraphicalPreferences::default()
+        };
+        let rewritten = preferences_file(&changed, after.as_deref());
+        assert_eq!(parse_graphical_preferences(&rewritten), Some(changed));
+        assert_eq!(after_command(&rewritten), after);
+    }
+
+    #[test]
+    fn no_or_a_blank_after_line_means_no_after_command() {
+        let plain = serialize_graphical_preferences(&GraphicalPreferences::default());
+        assert_eq!(after_command(&plain), None);
+        assert_eq!(after_command(&format!("{plain}after=  \n")), None);
+        assert_eq!(
+            preferences_file(&GraphicalPreferences::default(), None),
+            plain
         );
     }
 

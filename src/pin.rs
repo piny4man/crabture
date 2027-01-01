@@ -634,7 +634,10 @@ pub fn save(image: &image::RgbaImage) {
     let dir = crate::graphical_save_dir(preferences.location);
     std::fs::create_dir_all(&dir).ok();
     match crate::save_to_file(image, &dir, preferences.format.as_str()) {
-        Ok(path) => crate::notify("Screenshot saved", &format!("Saved to {}", path.display())),
+        Ok(path) => {
+            crate::notify("Screenshot saved", &format!("Saved to {}", path.display()));
+            crate::spawn_after_save(&path);
+        }
         Err(err) => eprintln!("crabture: could not save the pin: {err:#}"),
     }
 }

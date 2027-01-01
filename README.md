@@ -14,6 +14,7 @@ Standalone Linux screenshot tool written in Rust. No external dependencies requi
 - **Interactive area selection** — click and drag with visual overlay feedback
 - **Annotations** — draw arrows, lines, rectangles, ellipses, pen strokes and highlighter marks on the selected area before it is copied or saved
 - **Pin to screen** — float a capture above every window, to move, zoom, copy or save later
+- **After-save command** — run your own command on every saved capture, such as an upload, and get the link it prints on the clipboard
 - **Interactive TUI** — optional guided menu for timing, target, and save method
 - **Multi-monitor support** — list and capture any connected monitor
 - **Clipboard support** — copy screenshots directly to the clipboard
@@ -191,6 +192,19 @@ A pin is a capture floating above every window, framed in the appearance's accen
 
 Every pin on a desktop lives in one background process, which exits when the last pin closes. A pin is for one capture only: the toolbar's output choice is not changed by it. On Wayland a pin is a layer-shell surface on the overlay layer and stays on the monitor it was captured on; zooming needs `wp_viewporter`. On X11 it is an undecorated window that asks the window manager to keep it above the others.
 
+## After-save command
+
+Add an `after=` line to the preferences file (`$XDG_CONFIG_HOME/crabture/preferences`, typically `~/.config/crabture/preferences`) and crabture runs it with `sh` each time it saves a capture: from the toolbar, a direct command such as `--instant`, or `Ctrl+S` on a pin. Copying alone runs nothing. `{file}` stands for the saved file, already quoted for the shell, so do not quote it again:
+
+```sh
+after=curl -s -F file=@{file} https://0x0.st
+```
+
+- If the command prints a URL (the first `http://` or `https://` one in its output), crabture copies the URL in place of the image and the notification shows it.
+- The command runs on its own once the capture is saved and copied, so crabture closes as fast as without it. It is stopped after 60 seconds.
+- A command that fails or runs out of time shows a notification with its first line of error output or its exit code. Nothing else is reported.
+- crabture keeps the `after=` line when it rewrites the preferences file. Remove the line to stop running the command.
+
 ## Platform Notes
 
 - Wayland wlroots compositors use `libwayshot-xcap` for physical-resolution monitor capture and overlay exclusion. Hyprland window capture uses compositor window metadata when available.
@@ -207,6 +221,7 @@ Every pin on a desktop lives in one background process, which exits when the las
 - Multi-monitor: verify `SCREEN`/`F` captures the intended output and `--list-monitors` reports usable monitor identities.
 - Clipboard: verify copied images remain pasteable after the main `crabture` process exits.
 - Pins: on both Wayland and X11, at 1x and scaled, pin an area, a window and a full screen, and confirm the area pin covers its pixels exactly. Drag, zoom with the wheel and the keys, copy, save and close each pin (`Escape`, double-click, middle click), with several pins open at once.
+- After-save command: with an `after=` command that uploads and prints a URL, save from the toolbar, `--instant` and a pin, and confirm the URL is on the clipboard after the overlay closes. With a failing and a slow command (`sleep 90`), confirm the failure and timeout notifications.
 - Annotations: on both Wayland and X11, at 1x and scaled, draw with each tool (with and without `Shift` and fill, at several colours and widths), move and resize them by their frames and handles, delete, undo and redo shapes, then confirm the copied or saved image shows them exactly where the overlay did.
 
 ## Appearance
