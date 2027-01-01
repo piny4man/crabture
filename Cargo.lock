@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "crabture"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -687,6 +687,7 @@ dependencies = [
  "usvg",
  "wayland-client",
  "wayland-protocols",
+ "wl-clipboard-rs",
  "x11rb",
  "xcap",
 ]
