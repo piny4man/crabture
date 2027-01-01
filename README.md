@@ -17,7 +17,9 @@ Standalone Linux screenshot tool written in Rust. No external dependencies requi
 - **After-save command** — run your own command on every saved capture, such as an upload, and get the link it prints on the clipboard
 - **Interactive TUI** — optional guided menu for timing, target, and save method
 - **Multi-monitor support** — list and capture any connected monitor
-- **Clipboard support** — copy screenshots directly to the clipboard
+- **Clipboard support** — copy screenshots directly to the clipboard, as an image and as the file, so file managers and chat apps can paste it too
+- **Capture history** — the last 10 captures are kept, to list or copy again with `crabture --history`
+- **File name template** — name saved captures with a strftime template
 - **Delayed capture** — configurable countdown (5/10/20/30/60 seconds)
 - **Desktop notifications** — status feedback via system notifications
 - **Multiple formats** — save as PNG or JPG
@@ -102,6 +104,8 @@ That opens the graphical overlay. Choose `AREA`, `WINDOW`, or `SCREEN`, then cap
 | Save JPG files | `crabture --instant --format jpg` |
 | Save direct captures to a directory | `crabture --instant ~/screenshots` |
 | List monitor names, sizes, and scale | `crabture --list-monitors` |
+| List recent captures, newest first | `crabture --history` |
+| Copy the last capture again | `crabture --history --copy 1` |
 | Open the legacy terminal menu | `crabture --menu` |
 
 ### Command Examples
@@ -142,6 +146,11 @@ crabture --instant --format jpg ~/screenshots
 
 # List available monitors
 crabture --list-monitors
+
+# Recent captures; print the path of the second one; copy the last one again
+crabture --history
+crabture --history 2
+crabture --history --copy 1
 ```
 
 Running `crabture` with no arguments opens the graphical overlay. The graphical UI copies captures to the clipboard by default, remembers output preferences, and supports area, window, and full-screen capture. Direct commands such as `--instant`, `--monitor`, `--select`, and `--region` remain available for scripts and automation.
@@ -205,6 +214,19 @@ after=curl -s -F file=@{file} https://0x0.st
 - A command that fails or runs out of time shows a notification with its first line of error output or its exit code. Nothing else is reported.
 - crabture keeps the `after=` line when it rewrites the preferences file. Remove the line to stop running the command.
 
+## Copy, file names and history
+
+A copied capture is offered as `image/png`, as a `text/uri-list` and as `x-special/gnome-copied-files`: image editors and browsers paste the image, file managers paste a file, and chat apps attach it. The file is the saved capture when it was saved too, or else its entry in the history.
+
+Saved captures are named from the `file_name=` line of the preferences file, a strftime template without the extension. The default is `crabture_%Y-%m-%d_%H-%M-%S` (crabture versions before 0.21 used `screenshot_YYYYMMDD_HHMMSS`). `%Y`, `%y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%j` and `%%` are filled in, other `%` sequences are kept as written, and a `/` becomes `-`. A name that is taken gets `_2`, `_3`… before the extension.
+
+```sh
+file_name=shot_%Y%m%d-%H%M%S
+history=20
+```
+
+crabture keeps the last `history=` captures (10 by default, `0` turns the history off) in `$XDG_STATE_HOME/crabture/history` (typically `~/.local/state/crabture/history`). A saved capture is hard-linked there, so it takes no more space, unless the history is on another file system. Editing the saved file in place therefore changes its history entry too. `crabture --history` lists the entries, numbered from the newest; `crabture --history N` prints the path of entry `N`, and `crabture --history --copy N` copies it again. crabture keeps the `file_name=` and `history=` lines when it rewrites the preferences file.
+
 ## Platform Notes
 
 - Wayland wlroots compositors use `libwayshot-xcap` for physical-resolution monitor capture and overlay exclusion. Hyprland window capture uses compositor window metadata when available.
@@ -219,7 +241,8 @@ after=curl -s -F file=@{file} https://0x0.st
 - X11: verify area, window, and full-screen capture in the graphical UI, `--select`, and the direct capture commands; confirm the keyboard and pointer work normally after the overlay closes.
 - Scaling: verify area crops on 1x, integer-scaled, and fractional-scaled displays.
 - Multi-monitor: verify `SCREEN`/`F` captures the intended output and `--list-monitors` reports usable monitor identities.
-- Clipboard: verify copied images remain pasteable after the main `crabture` process exits.
+- Clipboard: verify copied images remain pasteable after the main `crabture` process exits, and that a file manager (Nautilus, Dolphin or Thunar) pastes a copied capture as a file, on both Wayland and X11.
+- History: with `history=2`, take three captures and confirm `crabture --history` lists the last two, and that `crabture --history --copy 1` pastes the newest.
 - Pins: on both Wayland and X11, at 1x and scaled, pin an area, a window and a full screen, and confirm the area pin covers its pixels exactly. Drag, zoom with the wheel and the keys, copy, save and close each pin (`Escape`, double-click, middle click), with several pins open at once.
 - After-save command: with an `after=` command that uploads and prints a URL, save from the toolbar, `--instant` and a pin, and confirm the URL is on the clipboard after the overlay closes. With a failing and a slow command (`sleep 90`), confirm the failure and timeout notifications.
 - Annotations: on both Wayland and X11, at 1x and scaled, draw with each tool (with and without `Shift` and fill, at several colours and widths), move and resize them by their frames and handles, delete, undo and redo shapes, then confirm the copied or saved image shows them exactly where the overlay did.

@@ -687,6 +687,7 @@ dependencies = [
  "usvg",
  "wayland-client",
  "wayland-protocols",
+ "wl-clipboard-rs",
  "x11rb",
  "xcap",
 ]

@@ -20,8 +20,10 @@ use xcap::{Monitor, Window};
 
 mod after;
 mod appearance;
+mod clipboard;
 mod editor;
 mod frame;
+mod history;
 mod lettering;
 mod loupe;
 mod open;
@@ -105,6 +107,15 @@ struct Cli {
     #[arg(long = "__clipboard-daemon", hide = true)]
     clipboard_daemon: Option<PathBuf>,
 
+    /// Internal: the file a copied capture stands for (do not use directly)
+    #[arg(long = "__clipboard-file", hide = true, requires = "clipboard_daemon")]
+    clipboard_file: Option<PathBuf>,
+
+    /// List the last captures, newest first.  With an entry number, print
+    /// that capture's file; with --copy as well, copy it again
+    #[arg(long)]
+    history: bool,
+
     /// Internal: the process that shows pinned captures (do not use directly)
     #[arg(long = "__pin-host", hide = true)]
     pin_host: Option<PathBuf>,
@@ -123,6 +134,7 @@ struct Cli {
 enum CliIntent {
     Internal,
     ListMonitors,
+    History,
     LegacyMenu,
     PickColor,
     DirectCapture,
@@ -157,6 +169,8 @@ struct PhysicalCrop {
 struct ClipboardDaemonCommand {
     exe: PathBuf,
     image_path: PathBuf,
+    /// The file the copy stands for, when it is already on disk.
+    file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -217,8 +231,15 @@ const CLIPBOARD_IMAGE_HEADER_LEN: usize = 16;
 const CLIPBOARD_TEXT_MAGIC: &[u8; 8] = b"CBTTEXT1";
 
 impl ClipboardDaemonCommand {
-    fn args(&self) -> [&Path; 2] {
-        [Path::new("--__clipboard-daemon"), self.image_path.as_path()]
+    fn args(&self) -> Vec<&OsStr> {
+        let mut args = vec![
+            OsStr::new("--__clipboard-daemon"),
+            self.image_path.as_os_str(),
+        ];
+        if let Some(file) = &self.file {
+            args.extend([OsStr::new("--__clipboard-file"), file.as_os_str()]);
+        }
+        args
     }
 }
 
@@ -230,7 +251,7 @@ fn main() -> Result<()> {
     // Internal clipboard daemon mode: read image from temp file and serve it
     // on the clipboard until another application overwrites it.
     if let Some(ref path) = cli.clipboard_daemon {
-        return clipboard_daemon(path);
+        return clipboard_daemon(path, cli.clipboard_file.as_deref());
     }
     if let Some(ref path) = cli.pin_host {
         return pin::host(path);
@@ -279,6 +300,9 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if matches!(intent, CliIntent::History) {
+        return run_history(cli.dir.as_deref(), cli.copy);
+    }
 
     let shot_dir = cli
         .dir
@@ -316,7 +340,10 @@ fn main() -> Result<()> {
                 },
             );
         }
-        CliIntent::Internal | CliIntent::ListMonitors | CliIntent::DirectCapture => {}
+        CliIntent::Internal
+        | CliIntent::ListMonitors
+        | CliIntent::History
+        | CliIntent::DirectCapture => {}
     }
 
     if cli.select {
@@ -375,6 +402,9 @@ fn cli_intent(cli: &Cli) -> CliIntent {
     }
     if cli.list_monitors {
         return CliIntent::ListMonitors;
+    }
+    if cli.history {
+        return CliIntent::History;
     }
     if cli.menu {
         return CliIntent::LegacyMenu;
@@ -758,11 +788,8 @@ fn save_graphical_preferences(preferences: &GraphicalPreferences) -> Result<()> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).context("failed to create preferences directory")?;
     }
-    let after = fs::read_to_string(&path)
-        .ok()
-        .and_then(|contents| after_command(&contents));
-    fs::write(path, preferences_file(preferences, after.as_deref()))
-        .context("failed to write preferences")
+    let previous = fs::read_to_string(&path).unwrap_or_default();
+    fs::write(path, preferences_file(preferences, &previous)).context("failed to write preferences")
 }
 
 fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String {
@@ -784,23 +811,47 @@ fn serialize_graphical_preferences(preferences: &GraphicalPreferences) -> String
 
 /// The `after=` command in a preferences file, if it has a non-blank one.
 fn after_command(contents: &str) -> Option<String> {
+    hand_written(contents, "after")
+}
+
+/// The preferences file for `preferences`, keeping the hand-written lines of
+/// the `previous` one.
+fn preferences_file(preferences: &GraphicalPreferences, previous: &str) -> String {
+    let mut contents = serialize_graphical_preferences(preferences);
+    for key in HAND_WRITTEN_KEYS {
+        if let Some(value) = hand_written(previous, key) {
+            contents.push_str(&format!("{key}={value}\n"));
+        }
+    }
+    contents
+}
+
+/// `history=` in a preferences file: how many captures the history keeps.
+fn history_limit(contents: &str) -> usize {
+    hand_written(contents, "history")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(history::DEFAULT_KEEP)
+}
+
+/// `file_name=` in a preferences file: the template saved files are named by.
+fn file_name_template(contents: &str) -> String {
+    hand_written(contents, "file_name").unwrap_or_else(|| history::DEFAULT_TEMPLATE.to_owned())
+}
+
+/// Keys that only a person writes in the preferences file: the toolbar
+/// never sets them, and keeps them when it rewrites the file.
+const HAND_WRITTEN_KEYS: [&str; 3] = ["after", "history", "file_name"];
+
+/// The last non-blank value of `key` in a preferences file.
+fn hand_written(contents: &str, key: &str) -> Option<String> {
     contents
         .lines()
         .filter_map(|line| line.split_once('='))
-        .filter(|(key, _)| key.trim() == "after")
-        .map(|(_, command)| command.trim())
+        .filter(|(found, _)| found.trim() == key)
+        .map(|(_, value)| value.trim())
         .next_back()
-        .filter(|command| !command.is_empty())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned)
-}
-
-/// The preferences file for `preferences`, keeping the `after` command.
-fn preferences_file(preferences: &GraphicalPreferences, after: Option<&str>) -> String {
-    let mut contents = serialize_graphical_preferences(preferences);
-    if let Some(after) = after {
-        contents.push_str(&format!("after={after}\n"));
-    }
-    contents
 }
 
 fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
@@ -823,8 +874,8 @@ fn parse_graphical_preferences(contents: &str) -> Option<GraphicalPreferences> {
             "cursor" => preferences.cursor = value.trim().parse().ok()?,
             "guides" => preferences.guides = value.trim().parse().ok()?,
             "quick" => preferences.quick = QuickMode::from_str(value.trim())?,
-            // Hand-written, and read on its own by `after_command`.
-            "after" => {}
+            // Hand-written, and read on their own by `hand_written`.
+            "after" | "history" | "file_name" => {}
             _ => return None,
         }
     }
@@ -1973,9 +2024,15 @@ fn save_screenshot(
             spawn_after_save(&path);
         }
         SaveHow::CopyAndSave => {
-            copy_to_clipboard(img)?;
+            // The clipboard comes first, pointing at the file about to be
+            // written, so the copy is as quick as a copy alone.
+            let preferences = fs::read_to_string(preferences_path()).unwrap_or_default();
+            let taken = history::now_millis();
+            let path = new_save_path(shot_dir, format, &preferences);
+            copy_image(img, Some(&path))?;
             perf::clipboard_set();
-            let path = save_to_file(img, shot_dir, format)?;
+            write_image(img, &path, format)?;
+            keep_in_history(&path, &preferences, taken);
             notify(
                 "Screenshot saved & copied",
                 &format!("Saved to {}", path.display()),
@@ -1987,6 +2044,13 @@ fn save_screenshot(
 }
 
 fn copy_to_clipboard(img: &image::RgbaImage) -> Result<()> {
+    copy_image(img, None)
+}
+
+/// Copy `img`, offered as a PNG and as `file`.  Without a file the daemon
+/// keeps the copy in the history, or in a file of its own with the history
+/// off.
+fn copy_image(img: &image::RgbaImage, file: Option<&Path>) -> Result<()> {
     // On Wayland/X11 the clipboard is "owned" by the setting process.  When
     // that process exits the content is lost.  To work around this we:
     //   1. Write raw RGBA image data to a temp file.
@@ -1996,14 +2060,14 @@ fn copy_to_clipboard(img: &image::RgbaImage) -> Result<()> {
     //   3. The parent returns immediately.
     let tmp = env::temp_dir().join(format!("crabture_clip_{}.rgba", process::id()));
     write_clipboard_image(&tmp, img)?;
-    spawn_clipboard_daemon(tmp)
+    spawn_clipboard_daemon(tmp, file.map(Path::to_path_buf))
 }
 
 /// Copy `text` the same way as an image: the daemon keeps it on the clipboard.
 fn copy_text_to_clipboard(text: &str) -> Result<()> {
     let tmp = env::temp_dir().join(format!("crabture_clip_{}.txt", process::id()));
     write_clipboard_text(&tmp, text)?;
-    spawn_clipboard_daemon(tmp)
+    spawn_clipboard_daemon(tmp, None)
 }
 
 /// Shift+I in the editor: the picked colour's hex goes to the clipboard
@@ -2066,11 +2130,14 @@ fn run_after_save(file: &Path) {
     }
 }
 
-fn spawn_clipboard_daemon(tmp: PathBuf) -> Result<()> {
-    let command = clipboard_daemon_command(
-        env::current_exe().context("could not find own executable")?,
-        tmp,
-    );
+fn spawn_clipboard_daemon(tmp: PathBuf, file: Option<PathBuf>) -> Result<()> {
+    let command = ClipboardDaemonCommand {
+        file,
+        ..clipboard_daemon_command(
+            env::current_exe().context("could not find own executable")?,
+            tmp,
+        )
+    };
 
     process::Command::new(&command.exe)
         .args(command.args())
@@ -2084,7 +2151,11 @@ fn spawn_clipboard_daemon(tmp: PathBuf) -> Result<()> {
 }
 
 fn clipboard_daemon_command(exe: PathBuf, image_path: PathBuf) -> ClipboardDaemonCommand {
-    ClipboardDaemonCommand { exe, image_path }
+    ClipboardDaemonCommand {
+        exe,
+        image_path,
+        file: None,
+    }
 }
 
 fn write_clipboard_image(path: &Path, img: &image::RgbaImage) -> Result<()> {
@@ -2153,8 +2224,9 @@ fn read_clipboard_image(path: &Path) -> Result<image::RgbaImage> {
 }
 
 /// Runs in the background child process: reads the image from `path`, places it
-/// on the clipboard, and blocks until another app overwrites it.
-fn clipboard_daemon(path: &Path) -> Result<()> {
+/// on the clipboard, and blocks until another app overwrites it.  An image is
+/// offered as a PNG and as `file`, or, without one, as a file the daemon keeps.
+fn clipboard_daemon(path: &Path, file: Option<&Path>) -> Result<()> {
     use arboard::SetExtLinux;
 
     if let Some(text) = read_clipboard_text(path)? {
@@ -2171,13 +2243,34 @@ fn clipboard_daemon(path: &Path) -> Result<()> {
     // Clean up the temp file now that we have the data in memory.
     fs::remove_file(path).ok();
 
+    // The file copy needs a PNG anyway, and a fast one is ready sooner.
+    let png = encode_png(&img, image::codecs::png::CompressionType::Fast)?;
+    let (file, own) = match file {
+        Some(file) => (Some(file.to_path_buf()), None),
+        None => {
+            let kept = keep_copy(&png);
+            (kept.0.clone(), kept.1)
+        }
+    };
+    let offers = match &file {
+        Some(file) => clipboard::offers(png, file),
+        None => vec![(clipboard::PNG, png)],
+    };
+    let served = serve_clipboard(&offers);
+    if let Some(own) = own {
+        fs::remove_file(own).ok();
+    }
+    if served.is_ok() {
+        return Ok(());
+    }
+
+    // Neither display server took the offers: the image alone, as before.
     let mut clipboard = Clipboard::new().context("failed to open clipboard")?;
     let data = ImageData {
         width: img.width() as usize,
         height: img.height() as usize,
         bytes: Cow::Borrowed(img.as_raw()),
     };
-
     clipboard
         .set()
         .wait()
@@ -2185,18 +2278,214 @@ fn clipboard_daemon(path: &Path) -> Result<()> {
         .context("failed to set clipboard image")
 }
 
-fn save_to_file(img: &image::RgbaImage, shot_dir: &Path, format: &str) -> Result<PathBuf> {
-    let name = file_name(format);
-    let path = shot_dir.join(&name);
-
-    if format.eq_ignore_ascii_case("jpg") || format.eq_ignore_ascii_case("jpeg") {
-        let file = fs::File::create(&path).context("failed to save screenshot")?;
-        write_jpeg(std::io::BufWriter::new(file), img)?;
-    } else {
-        img.save(&path).context("failed to save screenshot")?;
+/// Keep a copied capture on disk so the clipboard can offer it as a file: in
+/// the history, or, with the history off, in a file of the daemon's own that
+/// goes when the copy does (the second value).
+fn keep_copy(png: &[u8]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let preferences = fs::read_to_string(preferences_path()).unwrap_or_default();
+    let keep = history_limit(&preferences);
+    if keep > 0 {
+        let kept = history::record_bytes(&history::dir(), png, "png", keep, history::now_millis());
+        if kept.is_some() {
+            return (kept, None);
+        }
     }
+    let own = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join(format!("crabture_copy_{}.png", process::id()));
+    match fs::write(&own, png) {
+        Ok(()) => (Some(own.clone()), Some(own)),
+        Err(_) => (None, None),
+    }
+}
 
+/// Serve `offers` on the clipboard until something else is copied: through
+/// the Wayland data-control protocol, or as the X11 CLIPBOARD owner where
+/// the compositor has no such protocol or there is no Wayland at all.
+fn serve_clipboard(offers: &[(&str, Vec<u8>)]) -> Result<()> {
+    if env::var_os("WAYLAND_DISPLAY").is_some() {
+        use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
+
+        let sources = offers
+            .iter()
+            .map(|(mime, bytes)| MimeSource {
+                source: Source::Bytes(bytes.clone().into_boxed_slice()),
+                mime_type: MimeType::Specific((*mime).to_owned()),
+            })
+            .collect();
+        let mut options = Options::new();
+        options.foreground(true);
+        match options.copy_multi(sources) {
+            Ok(()) => return Ok(()),
+            Err(err) if env::var_os("DISPLAY").is_none() => {
+                return Err(err).context("failed to set the Wayland clipboard");
+            }
+            Err(_) => {}
+        }
+    }
+    x11::clipboard::serve(offers)
+}
+
+/// Save `img` in `shot_dir`, named by the `file_name=` template, and keep it
+/// in the history.
+fn save_to_file(img: &image::RgbaImage, shot_dir: &Path, format: &str) -> Result<PathBuf> {
+    let preferences = fs::read_to_string(preferences_path()).unwrap_or_default();
+    let taken = history::now_millis();
+    let path = new_save_path(shot_dir, format, &preferences);
+    write_image(img, &path, format)?;
+    keep_in_history(&path, &preferences, taken);
     Ok(path)
+}
+
+/// Where a capture saved now in `shot_dir` goes, by the `file_name=`
+/// template in `preferences`.
+fn new_save_path(shot_dir: &Path, format: &str, preferences: &str) -> PathBuf {
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let stem = history::render(&file_name_template(preferences), now);
+    history::unique_path(shot_dir, &stem, extension(format))
+}
+
+fn extension(format: &str) -> &'static str {
+    if format.eq_ignore_ascii_case("jpg") || format.eq_ignore_ascii_case("jpeg") {
+        "jpg"
+    } else {
+        "png"
+    }
+}
+
+fn write_image(img: &image::RgbaImage, path: &Path, format: &str) -> Result<()> {
+    let file = fs::File::create(path).context("failed to save screenshot")?;
+    let mut writer = std::io::BufWriter::new(file);
+    if extension(format) == "jpg" {
+        write_jpeg(&mut writer, img)?;
+    } else {
+        // Fast is ~4x quicker than Default on a 2880x1800 capture (35 ms vs
+        // 153 ms) for a file about a third larger: the save is on the path
+        // the user waits on, so speed wins.
+        std::io::Write::write_all(
+            &mut writer,
+            &encode_png(img, image::codecs::png::CompressionType::Fast)?,
+        )
+        .context("failed to save screenshot")?;
+    }
+    std::io::Write::flush(&mut writer).context("failed to save screenshot")
+}
+
+/// Encode `img` as a PNG.
+#[hotpath::measure]
+fn encode_png(
+    img: &image::RgbaImage,
+    compression: image::codecs::png::CompressionType,
+) -> Result<Vec<u8>> {
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut png,
+        compression,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .context("failed to encode screenshot as PNG")?;
+    Ok(png)
+}
+
+/// Keep the file saved at `path`, captured at `taken`, in the history.  A
+/// hard link, so this adds no copy to the save; best effort.
+fn keep_in_history(path: &Path, preferences: &str, taken: u128) {
+    let keep = history_limit(preferences);
+    history::record_file(&history::dir(), path, keep, taken);
+}
+
+/// `--history`: list the captures, print one's file, or copy one again.
+fn run_history(entry: Option<&Path>, copy: bool) -> Result<()> {
+    let entries = history::entries(&history::dir());
+    let Some(entry) = entry else {
+        if copy {
+            bail!("--history --copy needs an entry number, such as `crabture --history --copy 1`");
+        }
+        print!("{}", history_listing(&entries, local_offset()));
+        return Ok(());
+    };
+    let picked = pick_history_entry(&entries, &entry.to_string_lossy())?;
+    if !copy {
+        println!("{}", picked.path.display());
+        return Ok(());
+    }
+    let img = image::open(&picked.path)
+        .with_context(|| format!("could not read {}", picked.path.display()))?
+        .into_rgba8();
+    copy_image(&img, Some(&picked.path))?;
+    notify(
+        "Screenshot copied",
+        &format!("{} copied again", picked.path.display()),
+    );
+    Ok(())
+}
+
+fn local_offset() -> time::UtcOffset {
+    time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)
+}
+
+/// The `--history` listing: one capture a line, numbered from the newest.
+fn history_listing(entries: &[history::Entry], offset: time::UtcOffset) -> String {
+    if entries.is_empty() {
+        return "No captures in the history yet.\n".to_owned();
+    }
+    let mut listing = String::new();
+    for (number, entry) in entries.iter().enumerate() {
+        let when = i128::try_from(entry.millis)
+            .ok()
+            .and_then(|millis| OffsetDateTime::from_unix_timestamp_nanos(millis * 1_000_000).ok())
+            .map(|at| at.to_offset(offset));
+        let when = when.map_or_else(
+            || "????-??-?? ??:??:??".to_owned(),
+            |at| {
+                format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    at.year(),
+                    at.month() as u8,
+                    at.day(),
+                    at.hour(),
+                    at.minute(),
+                    at.second()
+                )
+            },
+        );
+        listing.push_str(&format!(
+            "{:>3}  {when}  {}\n",
+            number + 1,
+            entry.path.display()
+        ));
+    }
+    listing
+}
+
+/// The entry `number` (counted from 1, the newest) names.
+fn pick_history_entry<'a>(
+    entries: &'a [history::Entry],
+    number: &str,
+) -> Result<&'a history::Entry> {
+    if entries.is_empty() {
+        bail!("the history is empty");
+    }
+    number
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|at| entries.get(at))
+        .with_context(|| {
+            format!(
+                "no capture {number} in the history: pick 1 to {}, as `crabture --history` lists them",
+                entries.len()
+            )
+        })
 }
 
 /// Encode an RGBA image as a high-quality JPEG (quality 92).  The `image`
@@ -2235,25 +2524,6 @@ fn notify(title: &str, body: &str) {
         .timeout(notify_rust::Timeout::Milliseconds(2000))
         .show()
         .ok();
-}
-
-fn file_name(fmt: &str) -> String {
-    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-    let ts = format!(
-        "{:04}{:02}{:02}_{:02}{:02}{:02}",
-        now.year(),
-        now.month() as u8,
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second()
-    );
-    let ext = if fmt.eq_ignore_ascii_case("jpg") || fmt.eq_ignore_ascii_case("jpeg") {
-        "jpg"
-    } else {
-        "png"
-    };
-    format!("screenshot_{ts}.{ext}")
 }
 
 fn home() -> PathBuf {
@@ -3120,9 +3390,43 @@ mod tests {
             output: OutputDestination::Save,
             ..GraphicalPreferences::default()
         };
-        let rewritten = preferences_file(&changed, after.as_deref());
+        let rewritten = preferences_file(&changed, &hand_edited);
         assert_eq!(parse_graphical_preferences(&rewritten), Some(changed));
         assert_eq!(after_command(&rewritten), after);
+    }
+
+    #[test]
+    fn history_and_file_name_are_read_and_kept_when_preferences_are_rewritten() {
+        let hand_edited = format!(
+            "{}history = 3\nfile_name = shot_%H%M \n",
+            serialize_graphical_preferences(&GraphicalPreferences::default())
+        );
+        assert_eq!(
+            parse_graphical_preferences(&hand_edited),
+            Some(GraphicalPreferences::default())
+        );
+        assert_eq!(history_limit(&hand_edited), 3);
+        assert_eq!(file_name_template(&hand_edited), "shot_%H%M");
+
+        let rewritten = preferences_file(&GraphicalPreferences::default(), &hand_edited);
+        assert_eq!(history_limit(&rewritten), 3);
+        assert_eq!(file_name_template(&rewritten), "shot_%H%M");
+    }
+
+    #[test]
+    fn history_and_file_name_fall_back_to_their_defaults() {
+        let plain = serialize_graphical_preferences(&GraphicalPreferences::default());
+        assert_eq!(history_limit(&plain), history::DEFAULT_KEEP);
+        assert_eq!(
+            history_limit(&format!("{plain}history=lots\n")),
+            history::DEFAULT_KEEP
+        );
+        assert_eq!(history_limit(&format!("{plain}history=0\n")), 0);
+        assert_eq!(file_name_template(&plain), history::DEFAULT_TEMPLATE);
+        assert_eq!(
+            file_name_template(&format!("{plain}file_name=  \n")),
+            history::DEFAULT_TEMPLATE
+        );
     }
 
     #[test]
@@ -3131,7 +3435,7 @@ mod tests {
         assert_eq!(after_command(&plain), None);
         assert_eq!(after_command(&format!("{plain}after=  \n")), None);
         assert_eq!(
-            preferences_file(&GraphicalPreferences::default(), None),
+            preferences_file(&GraphicalPreferences::default(), &plain),
             plain
         );
     }
@@ -3362,8 +3666,72 @@ mod tests {
         assert_eq!(
             command.args(),
             [
-                Path::new("--__clipboard-daemon"),
-                Path::new("/tmp/crabture_clip_123.png")
+                OsStr::new("--__clipboard-daemon"),
+                OsStr::new("/tmp/crabture_clip_123.png")
+            ]
+        );
+    }
+
+    fn history_of(millis: &[u128]) -> Vec<history::Entry> {
+        millis
+            .iter()
+            .map(|millis| history::Entry {
+                path: PathBuf::from(format!("/state/history/{millis:013}.png")),
+                millis: *millis,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_history_listing_numbers_captures_from_the_newest() {
+        // 2027-01-01 10:00:00 and 09:30:05 UTC.
+        let entries = history_of(&[1_798_797_600_000, 1_798_795_805_000]);
+        assert_eq!(
+            history_listing(&entries, time::UtcOffset::from_hms(1, 0, 0).unwrap()),
+            concat!(
+                "  1  2027-01-01 11:00:00  /state/history/1798797600000.png\n",
+                "  2  2027-01-01 10:30:05  /state/history/1798795805000.png\n",
+            )
+        );
+        assert_eq!(
+            history_listing(&[], time::UtcOffset::UTC),
+            "No captures in the history yet.\n"
+        );
+    }
+
+    #[test]
+    fn a_history_entry_is_picked_by_its_number() {
+        let entries = history_of(&[3, 2, 1]);
+        assert_eq!(pick_history_entry(&entries, "1").unwrap().millis, 3);
+        assert_eq!(pick_history_entry(&entries, "3").unwrap().millis, 1);
+        for wrong in ["0", "4", "last"] {
+            let err = pick_history_entry(&entries, wrong).unwrap_err().to_string();
+            assert!(err.contains("1 to 3"), "{wrong}: {err}");
+        }
+        assert!(
+            pick_history_entry(&[], "1")
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+    }
+
+    #[test]
+    fn a_saved_capture_is_copied_as_the_file_it_was_saved_to() {
+        let command = ClipboardDaemonCommand {
+            file: Some(PathBuf::from("/home/me/Pictures/shot.png")),
+            ..clipboard_daemon_command(
+                PathBuf::from("/usr/bin/crabture"),
+                PathBuf::from("/tmp/crabture_clip_123.rgba"),
+            )
+        };
+        assert_eq!(
+            command.args(),
+            [
+                OsStr::new("--__clipboard-daemon"),
+                OsStr::new("/tmp/crabture_clip_123.rgba"),
+                OsStr::new("--__clipboard-file"),
+                OsStr::new("/home/me/Pictures/shot.png"),
             ]
         );
     }
