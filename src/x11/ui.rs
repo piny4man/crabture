@@ -787,7 +787,8 @@ impl<'a> Ui<'a> {
             command @ SessionCommand::CopyColor(_) => {
                 self.outcome = Some(Outcome::Command(command));
             }
-            SessionCommand::Capture => {
+            SessionCommand::Capture | SessionCommand::Pin => {
+                let pin = command == SessionCommand::Pin;
                 // The pointer may have left the monitor with the selection.
                 let selected = (preferences.mode == CaptureMode::Area)
                     .then(|| self.panels.iter().find(|p| p.selection.is_some()))
@@ -805,7 +806,12 @@ impl<'a> Ui<'a> {
                     },
                 );
                 let command = editor::annotate(command, self.editor.as_ref().map(|(_, e)| e));
-                self.outcome = Some(Outcome::Command(command));
+                if !pin {
+                    self.outcome = Some(Outcome::Command(command));
+                } else if command != SessionCommand::Capture {
+                    // Nothing chosen yet: nothing to pin.
+                    self.outcome = Some(Outcome::Command(command.pinned()));
+                }
             }
             SessionCommand::CaptureArea(_, _)
             | SessionCommand::CaptureWindow(_, _)

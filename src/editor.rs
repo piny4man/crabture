@@ -1687,6 +1687,9 @@ pub fn session_key(
     modifiers: KeyModifiers,
     typing: bool,
 ) -> Option<SessionCommand> {
+    if keysym == Keysym::F3 {
+        return Some(SessionCommand::Pin);
+    }
     if typing {
         let command = match keysym {
             Keysym::z | Keysym::Z | Keysym::y | Keysym::Y if modifiers.ctrl => {
@@ -3701,6 +3704,15 @@ mod tests {
             Some(SessionCommand::Capture)
         );
         assert_eq!(session_key(Keysym::space, none, false), None);
+        // F3 pins the annotated capture, even while typing.
+        assert_eq!(
+            session_key(Keysym::F3, none, false),
+            Some(SessionCommand::Pin)
+        );
+        assert_eq!(
+            session_key(Keysym::F3, none, true),
+            Some(SessionCommand::Pin)
+        );
         assert_eq!(
             session_key(Keysym::e, none, false),
             Some(SessionCommand::Edit(EditCommand::Tool(Tool::Ellipse)))

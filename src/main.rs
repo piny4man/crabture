@@ -25,6 +25,8 @@ mod loupe;
 mod open;
 mod overlay;
 mod perf;
+mod pin;
+mod pin_wayland;
 mod redact;
 mod render;
 mod scene;
@@ -100,6 +102,10 @@ struct Cli {
     /// Internal: daemon mode for clipboard persistence (do not use directly)
     #[arg(long = "__clipboard-daemon", hide = true)]
     clipboard_daemon: Option<PathBuf>,
+
+    /// Internal: the process that shows pinned captures (do not use directly)
+    #[arg(long = "__pin-host", hide = true)]
+    pin_host: Option<PathBuf>,
 
     /// Profiling: open the graphical UI, exit once it is on screen, and
     /// capture nothing. See docs/hotpath-profiling.md.
@@ -219,6 +225,9 @@ fn main() -> Result<()> {
     // on the clipboard until another application overwrites it.
     if let Some(ref path) = cli.clipboard_daemon {
         return clipboard_daemon(path);
+    }
+    if let Some(ref path) = cli.pin_host {
+        return pin::host(path);
     }
 
     if matches!(intent, CliIntent::ListMonitors) {
@@ -348,7 +357,7 @@ fn profile_scope(caller: &'static str) -> hotpath::HotpathGuard {
 }
 
 fn cli_intent(cli: &Cli) -> CliIntent {
-    if cli.clipboard_daemon.is_some() {
+    if cli.clipboard_daemon.is_some() || cli.pin_host.is_some() {
         return CliIntent::Internal;
     }
     if cli.measure {
@@ -505,10 +514,18 @@ fn stored_preferences(
     captured: GraphicalPreferences,
     shown: Option<GraphicalPreferences>,
 ) -> GraphicalPreferences {
-    shown.map_or(captured, |shown| GraphicalPreferences {
+    let stored = shown.map_or(captured, |shown| GraphicalPreferences {
         output: shown.output,
         ..captured
-    })
+    });
+    // A pin is for one capture only.
+    if stored.output == OutputDestination::Pin {
+        return GraphicalPreferences {
+            output: OutputDestination::default(),
+            ..stored
+        };
+    }
+    stored
 }
 
 /// Store the cursor and guides choices the toolbar made, whatever it did
@@ -534,16 +551,29 @@ fn finish_graphical_session(
             save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = selected_area_image(snapshots, &selection)?;
             remember_last_region(&selection);
+            if preferences.output == OutputDestination::Pin {
+                let corner = (selection.rect.0, selection.rect.1);
+                return pin_capture(img, snapshots, selection.output_name.as_deref(), |output| {
+                    Some(pin_spot(corner, selection.surface_size, output))
+                });
+            }
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureWindow(selection, preferences) => {
             save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = window_image(&selection)?;
+            if preferences.output == OutputDestination::Pin {
+                return pin_capture(img, snapshots, selection.output_name.as_deref(), |_| None);
+            }
             save_graphical_capture(&img, preferences)
         }
         SessionOutcome::CaptureFullScreen(selection, preferences) => {
             save_graphical_preferences(&stored_preferences(preferences, shown)).ok();
             let img = selected_full_screen_image(snapshots, &selection)?;
+            if preferences.output == OutputDestination::Pin {
+                let output = selection.output_name.as_deref();
+                return pin_capture(img.clone(), snapshots, output, |_| Some((0.0, 0.0)));
+            }
             save_graphical_capture(img, preferences)
         }
         SessionOutcome::CopyColor(color) => {
@@ -562,6 +592,83 @@ fn save_graphical_capture(img: &image::RgbaImage, preferences: GraphicalPreferen
     save_screenshot(img, how, &shot_dir, format)
 }
 
+/// Where a pin of an `image`-sized capture from `output` first shows: at
+/// `spot`, the capture's corner in the output's logical pixels, or in the
+/// middle of the output.  `snapshot` is the output's size in pixels.
+fn pin_placement(
+    output: &LogicalOutput,
+    snapshot: (u32, u32),
+    image: (u32, u32),
+    spot: Option<(f64, f64)>,
+) -> pin::Placement {
+    let ratio = if output.width > 0 {
+        f64::from(snapshot.0) / f64::from(output.width)
+    } else {
+        1.0
+    };
+    let ratio = if ratio.is_finite() && ratio > 0.0 {
+        ratio
+    } else {
+        1.0
+    };
+    let (x, y) = spot.unwrap_or_else(|| {
+        let centre = |side: u32, n: u32| (f64::from(side) - f64::from(n) / ratio) / 2.0;
+        (
+            centre(output.width, image.0).max(0.0),
+            centre(output.height, image.1).max(0.0),
+        )
+    });
+    pin::Placement {
+        output: Some(output.name.clone()),
+        origin: (output.x, output.y),
+        x: x.round() as i32,
+        y: y.round() as i32,
+        ratio,
+    }
+}
+
+/// The corner of an area captured at `corner` on an overlay surface of
+/// `surface` pixels, in the logical pixels of `output`.
+fn pin_spot(corner: (u32, u32), surface: (u32, u32), output: &LogicalOutput) -> (f64, f64) {
+    let axis = |at: u32, surface: u32, logical: u32| {
+        if surface == 0 || logical == 0 {
+            f64::from(at)
+        } else {
+            f64::from(at) * f64::from(logical) / f64::from(surface)
+        }
+    };
+    (
+        axis(corner.0, surface.0, output.width),
+        axis(corner.1, surface.1, output.height),
+    )
+}
+
+/// Hand `image` to the pin host, placed on the output named `output`.
+/// `spot` gives its corner on that output from the overlay's surface
+/// pixels; `None` centres it.
+fn pin_capture(
+    image: image::RgbaImage,
+    snapshots: &[OutputSnapshot],
+    output: Option<&str>,
+    spot: impl FnOnce(&LogicalOutput) -> Option<(f64, f64)>,
+) -> Result<()> {
+    let snapshot = output
+        .and_then(|name| snapshots.iter().find(|snap| snap.logical.name == name))
+        .or_else(|| snapshots.first())
+        .context("no monitors found")?;
+    let placement = pin_placement(
+        &snapshot.logical,
+        snapshot.image.dimensions(),
+        image.dimensions(),
+        spot(&snapshot.logical),
+    );
+    pin::send(&pin::PinRequest {
+        placement,
+        image,
+        requested_at: Some(pin::monotonic()),
+    })
+}
+
 fn graphical_save_plan(preferences: GraphicalPreferences) -> (SaveHow, &'static str) {
     (
         graphical_save_how(preferences.output),
@@ -574,6 +681,8 @@ fn graphical_save_how(output: OutputDestination) -> SaveHow {
         OutputDestination::Clipboard => SaveHow::Copy,
         OutputDestination::Save => SaveHow::Save,
         OutputDestination::CopyAndSave => SaveHow::CopyAndSave,
+        // `save_graphical_capture` hands pins over before it gets here.
+        OutputDestination::Pin => SaveHow::Copy,
     }
 }
 
@@ -2987,6 +3096,66 @@ mod tests {
         assert_eq!(stored_preferences(captured, Some(shown)), shown);
         // Without the toolbar's state, the capture's own preferences are kept.
         assert_eq!(stored_preferences(captured, None), captured);
+    }
+
+    #[test]
+    fn a_pin_is_never_stored_as_the_output() {
+        let shown = GraphicalPreferences {
+            output: OutputDestination::Save,
+            ..GraphicalPreferences::default()
+        };
+        let pinned = GraphicalPreferences {
+            output: OutputDestination::Pin,
+            ..shown
+        };
+        assert_eq!(stored_preferences(pinned, Some(shown)), shown);
+        assert_eq!(
+            stored_preferences(pinned, None).output,
+            OutputDestination::default()
+        );
+    }
+
+    #[test]
+    fn a_pin_shows_over_the_spot_it_was_captured_from() {
+        let output = LogicalOutput {
+            name: "DP-1".into(),
+            x: 1920,
+            y: 0,
+            width: 1280,
+            height: 800,
+        };
+        // A scale-2 output: 2560x1600 pixels for 1280x800 logical.
+        let at = pin_placement(&output, (2560, 1600), (400, 200), Some((100.0, 50.0)));
+        assert_eq!(
+            at,
+            pin::Placement {
+                output: Some("DP-1".into()),
+                origin: (1920, 0),
+                x: 100,
+                y: 50,
+                ratio: 2.0,
+            }
+        );
+        // With no spot, it is centred on the output.
+        let centred = pin_placement(&output, (2560, 1600), (400, 200), None);
+        assert_eq!((centred.x, centred.y), (540, 350));
+    }
+
+    #[test]
+    fn an_area_pin_starts_at_the_area_corner_in_logical_pixels() {
+        let output = LogicalOutput {
+            name: "DP-1".into(),
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+        };
+        // The overlay drew on a 2560x1600 surface for this output.
+        assert_eq!(pin_spot((200, 100), (2560, 1600), &output), (100.0, 50.0));
+        // A surface the size of the output maps one to one.
+        assert_eq!(pin_spot((200, 100), (1280, 800), &output), (200.0, 100.0));
+        // A surface that reports no size leaves the corner as it is.
+        assert_eq!(pin_spot((200, 100), (0, 0), &output), (200.0, 100.0));
     }
 
     #[test]
